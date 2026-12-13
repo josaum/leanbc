@@ -5,6 +5,7 @@ mod jepa_dag;
 mod kernel_pareto;
 mod lejepa;
 mod mdl_miner;
+mod prover;
 mod rewrite_miner;
 mod struct_lift;
 
@@ -1426,6 +1427,10 @@ fn run_cli() -> Result<(), String> {
     let mut pack_mode = false;
     let mut lejepa_mode = false;
     let mut jepa_dag_mode = false;
+    let mut prove_mode = false;
+    let mut prove_theorems: usize = 200;
+    let mut prove_top_k: usize = 24;
+    let mut prove_depth: usize = 3;
     let mut jepa_export_out: Option<PathBuf> = None;
     let mut jepa_load_in: Option<PathBuf> = None;
     let mut jepa_max_nodes: usize = 128;
@@ -1450,6 +1455,31 @@ fn run_cli() -> Result<(), String> {
             "--pack" => pack_mode = true,
             "--lejepa" => lejepa_mode = true,
             "--jepa-dag" => jepa_dag_mode = true,
+            "--prove" => prove_mode = true,
+            "--prove-theorems" => {
+                i += 1;
+                prove_theorems = args
+                    .get(i)
+                    .ok_or("missing <N> after --prove-theorems")?
+                    .parse()
+                    .map_err(|e| format!("invalid --prove-theorems: {e}"))?;
+            }
+            "--prove-top-k" => {
+                i += 1;
+                prove_top_k = args
+                    .get(i)
+                    .ok_or("missing <K> after --prove-top-k")?
+                    .parse()
+                    .map_err(|e| format!("invalid --prove-top-k: {e}"))?;
+            }
+            "--prove-depth" => {
+                i += 1;
+                prove_depth = args
+                    .get(i)
+                    .ok_or("missing <D> after --prove-depth")?
+                    .parse()
+                    .map_err(|e| format!("invalid --prove-depth: {e}"))?;
+            }
             "--jepa-export" => {
                 i += 1;
                 jepa_export_out = Some(PathBuf::from(
@@ -1596,9 +1626,9 @@ fn run_cli() -> Result<(), String> {
         return Ok(());
     }
 
-    let collect_lbcj = jepa_dag_mode || jepa_export_out.is_some();
+    let collect_lbcj = jepa_dag_mode || jepa_export_out.is_some() || prove_mode;
     let skip_profile_arena = collect_lbcj && !pack_mode && !compare_v2;
-    let prof = stream_real_olean_corpora(
+    let mut prof = stream_real_olean_corpora(
         &oleans,
         &extra_paths,
         verify,
@@ -1661,6 +1691,71 @@ fn run_cli() -> Result<(), String> {
                 jepa_samples,
             )?;
             print_dag_lejepa_ablation(&abl, dag_epochs);
+        }
+        if prove_mode {
+            let dag_epochs = lejepa_epochs.clamp(6, 16);
+            let cfg = prover::ProverConfig {
+                max_depth: prove_depth,
+                top_k: prove_top_k,
+                ..prover::ProverConfig::default()
+            };
+            let ds_owned = ds.clone();
+            let (arena, decls, meta, code, wk, scratch) = prof.session.env_parts_mut();
+            let report = prover::run_bytecode_prover_ablation(
+                arena,
+                decls,
+                meta,
+                code,
+                wk,
+                scratch,
+                &ds_owned,
+                prove_theorems,
+                dag_epochs,
+                &cfg,
+            );
+            println!(
+                "=== BYTECODE-NATIVE LEJEPA PROOF SEARCH ABLATION (0 B ADDED TO TCB; 100% lbc-kernel VERIFIED) ==="
+            );
+            println!(
+                "  Corpus: {} total decls | train_prefix={} | held-out test theorems={} | depth={} top_k={} | LeJEPA+Bilin train={:.1} ms",
+                report.total_decls,
+                report.train_decls,
+                report.eval_theorems,
+                cfg.max_depth,
+                cfg.top_k,
+                report.train_ms,
+            );
+            println!(
+                "  {:<24} | {:>11} | {:>7} | {:>8} | {:>9} | {:>9} | {:>9}",
+                "Ranker", "Solved/Tot", "Pass@1", "Verified", "ViaPrem", "AvgNodes", "Time(ms)"
+            );
+            println!("  {}", "-".repeat(94));
+            for r in &report.runs {
+                let pct = 100.0 * (r.solved as f64) / (r.total_theorems.max(1) as f64);
+                println!(
+                    "  {:<24} | {:>5}/{:<5} | {:>6.2}% | {:>8} | {:>9} | {:>9.1} | {:>9.1}",
+                    r.ranker.label(),
+                    r.solved,
+                    r.total_theorems,
+                    pct,
+                    r.kernel_verified,
+                    r.solved_with_premise,
+                    r.avg_nodes,
+                    r.total_ms,
+                );
+            }
+            if let Some(best) = report.runs.last() {
+                if !best.sample_solved.is_empty() {
+                    println!("\n  Sample kernel-verified bytecode proofs synthesized from scratch ({}):", best.ranker.label());
+                    for (tname, nodes, prem) in &best.sample_solved {
+                        match prem {
+                            Some(p) => println!("    [VERIFIED] {tname} ({nodes} DAG nodes, premise: {p})"),
+                            None => println!("    [VERIFIED] {tname} ({nodes} DAG nodes, local CIC)"),
+                        }
+                    }
+                }
+            }
+            println!();
         }
         if !lejepa_mode && !pack_mode {
             return Ok(());

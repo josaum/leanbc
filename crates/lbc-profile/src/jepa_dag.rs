@@ -455,7 +455,7 @@ fn expr_uses_bvar0(arena: &Arena, root: ExprId) -> bool {
 /// Extracts an expression DAG into flat Hamilton topological post-order (children strictly
 /// precede parents), keeping at most `max_nodes` BFS-selected upper-DAG nodes (substituting
 /// deeper pruned subtrees with `OP_HOLE`) while also returning the exact un-capped DAG node count.
-fn extract_postorder_dag(
+pub fn extract_postorder_dag(
     arena: &Arena,
     root: ExprId,
     max_nodes: usize,
@@ -760,7 +760,7 @@ pub fn mask_postorder_dag(slice: &[LbcjNode], mask_prob: f64, rng: &mut u64) -> 
 // Asymmetric Bottom-Up Structural Post-Order DAG Encoder + Exact Reverse BPTT
 // ============================================================================
 
-const CONST_BUCKETS: usize = 64;
+const CONST_BUCKETS: usize = 512;
 const BVAR_BUCKETS: usize = 16;
 const FLAG_BUCKETS: usize = 16;
 
@@ -853,9 +853,16 @@ impl DagEncoder {
         }
     }
 
+    /// Two-hash signed feature hashing over 512 buckets (`512 x 512 = 262,144` distinct symbol
+    /// signatures with zero dynamic vocabulary growth, mitigating hash collisions on 10k+ decls).
     #[inline]
-    fn const_bucket(aux: u32) -> usize {
-        ((aux.wrapping_mul(0x9E37_79B1)) >> 26) as usize % CONST_BUCKETS
+    fn const_buckets2(aux: u32) -> (usize, usize, f64) {
+        let h1 = aux.wrapping_mul(0x9E37_79B1);
+        let h2 = aux.wrapping_mul(0x85EB_CA6B) ^ (aux >> 13);
+        let b1 = ((h1 >> 23) as usize) % CONST_BUCKETS;
+        let b2 = ((h2 >> 16) as usize) % CONST_BUCKETS;
+        let s2 = if (h2 & 1) == 0 { 1.0 } else { -1.0 };
+        (b1, b2, s2)
     }
 
     /// Single cache-friendly topological post-order forward sweep.
@@ -887,10 +894,11 @@ impl DagEncoder {
                 acc[j] = self.b[j] + op_row[j] + fl_row[j];
             }
             if node.op == 3 || node.op == 8 {
-                let cb = Self::const_bucket(node.aux);
-                let row = &self.e_const[cb * h..(cb + 1) * h];
+                let (b1, b2, s2) = Self::const_buckets2(node.aux);
+                let r1 = &self.e_const[b1 * h..(b1 + 1) * h];
+                let r2 = &self.e_const[b2 * h..(b2 + 1) * h];
                 for j in 0..h {
-                    acc[j] += row[j];
+                    acc[j] += 0.70710678 * (r1[j] + s2 * r2[j]);
                 }
             } else if node.op == 0 {
                 let bb = (node.aux as usize).min(BVAR_BUCKETS - 1);
@@ -1032,9 +1040,11 @@ impl DagEncoder {
                 grad.e_flag[flag_idx * h + j] += delta[j];
             }
             if node.op == 3 || node.op == 8 {
-                let cb = Self::const_bucket(node.aux);
+                let (b1, b2, s2) = Self::const_buckets2(node.aux);
                 for j in 0..h {
-                    grad.e_const[cb * h + j] += delta[j];
+                    let g = 0.70710678 * delta[j];
+                    grad.e_const[b1 * h + j] += g;
+                    grad.e_const[b2 * h + j] += s2 * g;
                 }
             } else if node.op == 0 {
                 let bb = (node.aux as usize).min(BVAR_BUCKETS - 1);
@@ -2035,6 +2045,247 @@ fn eval_proof_deps_premise_selection(
         bilin_mrr: bil_mrr_sum / nf,
         random_r10: 100.0 * rand_r10_sum / nf,
         random_r50: 100.0 * rand_r50_sum / nf,
+    }
+}
+
+/// Trained Stratum-Centered SIGReg `DagEncoder` + InfoNCE bilinear premise-selection head
+/// (`s(g, p) = z_g^T W z_p`) for causal bytecode-native proof search.
+pub struct TrainedPremiseModel {
+    pub enc: DagEncoder,
+    pub bilin_w: Vec<f64>,
+    pub dim: usize,
+    pub cand_zn: HashMap<u32, Vec<f64>>,
+    pub max_nodes: usize,
+}
+
+impl TrainedPremiseModel {
+    /// Encode any live `Arena` goal expression (including subgoals synthesized in `ScratchArena`)
+    /// into its L2-normalized latent vector `z_goal` and project `g_proj = z_goal^T W`.
+    pub fn encode_goal_proj(&self, arena: &Arena, goal_ty: ExprId) -> Vec<f64> {
+        let mut nodes = Vec::with_capacity(64);
+        let mut deps = Vec::with_capacity(16);
+        extract_postorder_dag(arena, goal_ty, self.max_nodes, &mut nodes, &mut deps);
+        let (z, _) = self.enc.forward(&nodes);
+        let norm = z.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+        let d = self.dim;
+        let mut proj = vec![0.0f64; d];
+        for j in 0..d {
+            let mut s = 0.0;
+            for i in 0..d {
+                s += (z[i] / norm) * self.bilin_w[i * d + j];
+            }
+            proj[j] = s;
+        }
+        proj
+    }
+
+    /// Score a single candidate `ConstId` against a pre-projected goal vector `g_proj`.
+    #[inline]
+    pub fn score_candidate(&self, g_proj: &[f64], const_id: u32) -> f64 {
+        let Some(pz) = self.cand_zn.get(&const_id) else {
+            return f64::NEG_INFINITY;
+        };
+        let mut dot = 0.0;
+        for (a, b) in g_proj.iter().zip(pz.iter()) {
+            dot += a * b;
+        }
+        dot
+    }
+}
+
+/// Trains a causal Stratum-Centered SIGReg `DagEncoder` + bilinear InfoNCE premise head
+/// strictly on `train_ids` (zero leakage from held-out test theorems).
+pub fn train_causal_premise_model(
+    dataset: &LbcjDataset,
+    train_ids: &[usize],
+    hidden_dim: usize,
+    latent_dim: usize,
+    epochs: usize,
+    seed: u64,
+) -> TrainedPremiseModel {
+    let cfg = DagLejepaConfig {
+        hidden_dim,
+        latent_dim,
+        epochs,
+        batch_size: 128,
+        num_slices: 32,
+        lam: 0.05,
+        lr: 0.012,
+        mask_prob: 0.30,
+        mode: SigRegMode::StratifiedCentered,
+        seed,
+    };
+    let (enc, _) = train_and_eval_dag_lejepa(dataset, &cfg, "ProverLeJEPA", train_ids, &[]);
+    let d = latent_dim;
+
+    // Pre-encode every declaration's PermArena type DAG into L2-normalized latent vectors.
+    let mut cid_to_idx: HashMap<u32, usize> = HashMap::with_capacity(dataset.decls.len());
+    let mut cand_zn: HashMap<u32, Vec<f64>> = HashMap::with_capacity(dataset.decls.len());
+    for (di, decl) in dataset.decls.iter().enumerate() {
+        cid_to_idx.insert(decl.const_id, di);
+        let (z, _) = enc.forward(dataset.type_slice(decl));
+        let norm = z.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+        cand_zn.insert(decl.const_id, z.into_iter().map(|x| x / norm).collect());
+    }
+
+    // Build causal training pairs `(z_goal, [pos_const_id], goal_di)` strictly from `train_ids`.
+    // Also bucket candidates by their root-node `aux` (conclusion head) for hard-negative mining.
+    let mut train_cids: Vec<(usize, u32)> = Vec::new();
+    let mut head_buckets: HashMap<u32, Vec<(usize, u32)>> = HashMap::new();
+    let mut decl_head: Vec<u32> = vec![u32::MAX; dataset.decls.len()];
+    for (di, decl) in dataset.decls.iter().enumerate() {
+        let tslice = dataset.type_slice(decl);
+        let h_aux = tslice
+            .iter()
+            .rev()
+            .find(|n| n.op == 3)
+            .map(|n| n.aux)
+            .unwrap_or(u32::MAX);
+        decl_head[di] = h_aux;
+        if decl.decl_kind == 0 || decl.decl_kind == 1 || decl.decl_kind == 2 || decl.decl_kind == 6 {
+            train_cids.push((di, decl.const_id));
+            if h_aux != u32::MAX {
+                head_buckets.entry(h_aux).or_default().push((di, decl.const_id));
+            }
+        }
+    }
+    let mut tr_goals: Vec<(Vec<f64>, Vec<u32>, usize, u32)> = Vec::new();
+    for &di in train_ids {
+        let decl = &dataset.decls[di];
+        if decl.decl_kind != 2 {
+            continue;
+        }
+        let s = decl.proof_dep_off as usize;
+        let e = s + decl.proof_dep_len as usize;
+        let mut pos = Vec::new();
+        for &cid in &dataset.deps[s..e] {
+            if let Some(&pidx) = cid_to_idx.get(&cid)
+                && pidx < di
+                && !pos.contains(&cid)
+            {
+                pos.push(cid);
+            }
+        }
+        if !pos.is_empty()
+            && let Some(gz) = cand_zn.get(&decl.const_id)
+        {
+            tr_goals.push((gz.clone(), pos, di, decl_head[di]));
+        }
+    }
+
+    // Train bilinear head W (initialized to I_d) with hard-negative sampled InfoNCE + Adam.
+    let mut w = vec![0.0f64; d * d];
+    for i in 0..d {
+        w[i * d + i] = 1.0;
+    }
+    let mut m_w = vec![0.0f64; d * d];
+    let mut v_w = vec![0.0f64; d * d];
+    let mut rng = seed ^ 0xD1CE_CAFE_F00D_1234;
+    let n_neg = 48usize.min(train_cids.len().saturating_sub(1));
+    let temp = 0.20f64;
+    let mut adam_step = 0i32;
+
+    if !tr_goals.is_empty() && n_neg >= 2 {
+        for _epoch in 0..14 {
+            let mut gw = vec![0.0f64; d * d];
+            let mut count = 0usize;
+            for (gz, pos_list, goal_di, g_head) in &tr_goals {
+                let mut g_proj = vec![0.0f64; d];
+                for j in 0..d {
+                    let mut s = 0.0;
+                    for i in 0..d {
+                        s += gz[i] * w[i * d + j];
+                    }
+                    g_proj[j] = s;
+                }
+                let same_head = head_buckets.get(g_head);
+                for &pos_cid in pos_list.iter().take(6) {
+                    let mut cands_cid = Vec::with_capacity(1 + n_neg);
+                    cands_cid.push(pos_cid);
+                    // 50% hard negatives from the same conclusion-head bucket (matching prover lookup!)
+                    if let Some(hb) = same_head {
+                        let target_hard = 1 + n_neg / 2;
+                        let mut tries = 0usize;
+                        while cands_cid.len() < target_hard && tries < n_neg * 2 {
+                            tries += 1;
+                            let (ci_di, cid) = hb[(splitmix64(&mut rng) as usize) % hb.len()];
+                            if ci_di < *goal_di && !pos_list.contains(&cid) {
+                                cands_cid.push(cid);
+                            }
+                        }
+                    }
+                    // Remaining negatives sampled causally across all prior declarations.
+                    let mut tries = 0usize;
+                    while cands_cid.len() < 1 + n_neg && tries < n_neg * 4 {
+                        tries += 1;
+                        let (ci_di, cid) = train_cids[(splitmix64(&mut rng) as usize) % train_cids.len()];
+                        if ci_di < *goal_di && !pos_list.contains(&cid) {
+                            cands_cid.push(cid);
+                        }
+                    }
+                    if cands_cid.len() < 2 {
+                        continue;
+                    }
+                    let mut logits = Vec::with_capacity(cands_cid.len());
+                    let mut max_l = f64::NEG_INFINITY;
+                    for &cid in &cands_cid {
+                        let pz = &cand_zn[&cid];
+                        let mut dot = 0.0;
+                        for j in 0..d {
+                            dot += g_proj[j] * pz[j];
+                        }
+                        let l = dot / temp;
+                        if l > max_l {
+                            max_l = l;
+                        }
+                        logits.push(l);
+                    }
+                    let mut exp_sum = 0.0;
+                    for l in &mut logits {
+                        *l = (*l - max_l).exp();
+                        exp_sum += *l;
+                    }
+                    let inv_s = 1.0 / exp_sum.max(1e-12);
+                    let mut dp = vec![0.0f64; d];
+                    for (k, &cid) in cands_cid.iter().enumerate() {
+                        let prob = logits[k] * inv_s;
+                        let coeff = (prob - if k == 0 { 1.0 } else { 0.0 }) / temp;
+                        let pz = &cand_zn[&cid];
+                        for j in 0..d {
+                            dp[j] += coeff * pz[j];
+                        }
+                    }
+                    for i in 0..d {
+                        for j in 0..d {
+                            gw[i * d + j] += gz[i] * dp[j];
+                        }
+                    }
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                adam_step += 1;
+                let inv_c = 1.0 / (count as f64);
+                let b1 = 0.9f64;
+                let b2 = 0.999f64;
+                let bc1 = 1.0 - b1.powi(adam_step);
+                let bc2 = 1.0 - b2.powi(adam_step);
+                for idx in 0..(d * d) {
+                    let g = gw[idx] * inv_c + 1e-3 * w[idx];
+                    m_w[idx] = b1 * m_w[idx] + (1.0 - b1) * g;
+                    v_w[idx] = b2 * v_w[idx] + (1.0 - b2) * g * g;
+                    w[idx] -= 0.05 * (m_w[idx] / bc1) / ((v_w[idx] / bc2).sqrt() + 1e-8);
+                }
+            }
+        }
+    }
+
+    TrainedPremiseModel {
+        enc,
+        bilin_w: w,
+        dim: d,
+        cand_zn,
+        max_nodes: dataset.max_nodes_per_view,
     }
 }
 

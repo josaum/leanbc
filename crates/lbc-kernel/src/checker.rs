@@ -1244,6 +1244,9 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 }
             }
             ExprKind::Const { id, .. } => {
+                if self.get_decl(id).is_none() {
+                    return None;
+                }
                 let m = self.meta.get(id);
                 if (m & CM_KIND_MASK) == CM_KIND_DEF {
                     Some((DeltaPrio::Def(meta_hints(m)), Some(id)))
