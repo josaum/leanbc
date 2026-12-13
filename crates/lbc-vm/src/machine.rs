@@ -14,6 +14,8 @@ use lbc_isa::{
     WellKnownTag, matches_schema,
 };
 
+const NAT_PROBE_MAX_FUEL: u64 = 128;
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum VmError {
     OutOfFuel,
@@ -345,19 +347,17 @@ impl<'a, 'c> Vm<'a, 'c> {
         let cmeta = self.meta.get(cid);
         if (cmeta & CM_IS_NAT_BUILTIN) != 0 && args.len() >= 2 {
             let tag = WellKnownTag::from_meta(cmeta);
-            if tag != WellKnownTag::NatSucc {
-                if let Some(a) = self.extract_nat_whnf(arena, args[0], k_hook)? {
-                    if let Some(b) = self.extract_nat_whnf(arena, args[1], k_hook)? {
-                        if let Some(base_res) = self.eval_nat_binop(arena, tag, &a, &b) {
-                            self.stats.nat_fast_ops += 1;
-                            let mut out = base_res;
-                            for &extra in &args[2..] {
-                                out = arena.mk_app(out, extra);
-                            }
-                            return Ok(Some(out));
-                        }
-                    }
+            if tag != WellKnownTag::NatSucc
+                && let Some(a) = self.probe_nat_operand(arena, args[0], k_hook)?
+                && let Some(b) = self.probe_nat_operand(arena, args[1], k_hook)?
+                && let Some(base_res) = self.eval_nat_binop(arena, tag, &a, &b)
+            {
+                self.stats.nat_fast_ops += 1;
+                let mut out = base_res;
+                for &extra in &args[2..] {
+                    out = arena.mk_app(out, extra);
                 }
+                return Ok(Some(out));
             }
         }
         if !def.code.is_none() {
@@ -1210,16 +1210,51 @@ impl<'a, 'c> Vm<'a, 'c> {
         Ok(None)
     }
 
+    fn probe_nat_operand<K: KRuleHook>(
+        &mut self,
+        arena: &mut Arena,
+        operand: ExprId,
+        k_hook: &mut K,
+    ) -> Result<Option<BigNat>, VmError> {
+        let node = arena.expr_node(operand);
+        if !node.has_fvar() && !node.has_loose_bvars() {
+            // Closed aliases can need substantial reduction before BigNat
+            // arithmetic applies. Let them use the ordinary reduction fuel.
+            return self.extract_nat_whnf(arena, operand, false, k_hook);
+        }
+
+        // An open operand can expand a long successor spine without reaching
+        // a literal. Keep most of the fuel for ordinary unfolding.
+        let allowance = (self.fuel / 4).min(NAT_PROBE_MAX_FUEL);
+        let reserved = self.fuel - allowance;
+        self.fuel = allowance;
+        let result = self.extract_nat_whnf(arena, operand, true, k_hook);
+        let allowance_exhausted = self.fuel == 0;
+        self.fuel += reserved;
+        match result {
+            Err(VmError::OutOfFuel) if allowance_exhausted && reserved > 0 => Ok(None),
+            result => result,
+        }
+    }
+
     fn extract_nat_whnf<K: KRuleHook>(
         &mut self,
         arena: &mut Arena,
         mut e: ExprId,
+        metered_probe: bool,
         k_hook: &mut K,
     ) -> Result<Option<BigNat>, VmError> {
         let mut succs: u64 = 0;
         loop {
-            let mut w = self.whnf_impl(arena, e, false, k_hook)?;
-            match self.classify_nat_head(arena, w) {
+            let w = self.whnf_impl(arena, e, false, k_hook)?;
+            let head = match self.classify_nat_head(arena, w) {
+                NatHead::Other => {
+                    let w = self.whnf_impl(arena, w, true, k_hook)?;
+                    self.classify_nat_head(arena, w)
+                }
+                head => head,
+            };
+            match head {
                 NatHead::Val(n) => {
                     return Ok(Some(if succs == 0 {
                         n
@@ -1228,22 +1263,10 @@ impl<'a, 'c> Vm<'a, 'c> {
                     }));
                 }
                 NatHead::Succ(inner) => {
-                    succs = succs.saturating_add(1);
-                    e = inner;
-                    continue;
-                }
-                NatHead::Other => {}
-            }
-            w = self.whnf_impl(arena, w, true, k_hook)?;
-            match self.classify_nat_head(arena, w) {
-                NatHead::Val(n) => {
-                    return Ok(Some(if succs == 0 {
-                        n
-                    } else {
-                        n.add(&BigNat::from_u64(succs))
-                    }));
-                }
-                NatHead::Succ(inner) => {
+                    // Charge a probe even when the constructor came from a cache.
+                    if metered_probe {
+                        self.tick()?;
+                    }
                     succs = succs.saturating_add(1);
                     e = inner;
                 }
@@ -2025,6 +2048,84 @@ mod tests {
     use lbc_isa::bytecode::CodeBuilder;
     use lbc_isa::decl::{ConstantHeader, DefinitionVal};
     use lbc_isa::{BinderInfo, Bundle, DefinitionSafety, ReducibilityHints};
+
+    #[test]
+    fn nat_operand_probe_reserves_fuel_for_fallback() {
+        let mut arena = Arena::new();
+        let zero = arena.lvl_zero();
+        let one = arena.lvl_succ(zero);
+        let prop = arena.mk_sort(zero);
+        let type_zero = arena.mk_sort(one);
+        let literal = arena.mk_lit_nat(BigNat::from_u64(4));
+        let name = arena.mk_name_path("unused");
+        let mut closed = literal;
+        let mut symbolic = arena.mk_fvar(1);
+        for _ in 0..=NAT_PROBE_MAX_FUEL {
+            symbolic = arena.mk_let(name, type_zero, prop, symbolic, true);
+            closed = arena.mk_let(name, type_zero, prop, closed, true);
+        }
+
+        let known = WellKnown::default();
+        let meta = ConstMetaTable::default();
+        let mut caches = VmCaches::new();
+        let start = 1024;
+        let mut vm = Vm::new(
+            &[],
+            &meta,
+            &[],
+            &known,
+            &mut caches,
+            VmConfig { fuel: start },
+        );
+
+        assert_eq!(
+            vm.probe_nat_operand(&mut arena, symbolic, &mut NoKRule),
+            Ok(None)
+        );
+        assert_eq!(vm.fuel, start - NAT_PROBE_MAX_FUEL);
+        vm.fuel = 12;
+        assert_eq!(
+            vm.probe_nat_operand(&mut arena, symbolic, &mut NoKRule),
+            Ok(None)
+        );
+        assert_eq!(vm.fuel, 9);
+
+        vm.fuel = start;
+        assert_eq!(
+            vm.probe_nat_operand(&mut arena, closed, &mut NoKRule),
+            Ok(Some(BigNat::from_u64(4)))
+        );
+        assert!(start - vm.fuel > NAT_PROBE_MAX_FUEL);
+        vm.fuel = 0;
+        assert_eq!(
+            vm.probe_nat_operand(&mut arena, symbolic, &mut NoKRule),
+            Err(VmError::OutOfFuel)
+        );
+    }
+
+    #[test]
+    fn nat_operand_probe_charges_cached_successors() {
+        let mut arena = Arena::new();
+        let known = WellKnown {
+            nat_succ: Some(ConstId(0)),
+            ..WellKnown::default()
+        };
+        let succ = arena.mk_const(ConstId(0), &[]);
+        let mut term = arena.mk_fvar(1);
+        let mut caches = VmCaches::new();
+        for _ in 0..16 {
+            term = arena.mk_app(succ, term);
+            caches.whnf_core.insert(term, term);
+        }
+        let meta = ConstMetaTable::default();
+        let mut vm = Vm::new(&[], &meta, &[], &known, &mut caches, VmConfig { fuel: 12 });
+
+        assert_eq!(
+            vm.probe_nat_operand(&mut arena, term, &mut NoKRule),
+            Ok(None)
+        );
+        assert_eq!(vm.fuel, 9);
+    }
 
     #[test]
     fn bytecode_vm_reduces_church_numerals_and_open_fvars() {
