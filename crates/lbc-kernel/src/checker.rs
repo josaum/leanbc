@@ -1,5 +1,5 @@
 use crate::adaptive::{AdaptiveCtrl, AdaptiveMetrics};
-use crate::error::KernelError;
+use crate::error::{KernelError, diagnostic_name};
 use crate::inductive::{self, unwind_app};
 use crate::level;
 use alloc::string::String;
@@ -99,8 +99,44 @@ impl KernelScratch {
         }
     }
 
-    /// O(1) logical reset of ephemeral per-declaration state (zero deallocations, zero writes),
-    /// keeping crystallized `perm_whnf` and `CoUnfoldTable` alive across declarations.
+    /// Find unseen prerequisites before type checking an arbitrary-order declaration.
+    /// States are 0 (unseen), 1 (visiting) and 2 (verified). This is only a scheduling
+    /// hint. The kernel still checks visibility, including back edges and self references.
+    pub fn collect_pending_refs(
+        &mut self,
+        arena: &Arena,
+        decl: &ConstantInfo,
+        state: &[u8],
+        pending: &mut Vec<usize>,
+    ) {
+        pending.clear();
+        if decl.is_unsafe() {
+            return;
+        }
+        self.wf_stack.clear();
+        match decl {
+            ConstantInfo::Def(v) => self.wf_stack.push(v.value),
+            ConstantInfo::Thm(v) => self.wf_stack.push(v.value),
+            ConstantInfo::Opaque(v) => self.wf_stack.push(v.value),
+            ConstantInfo::Axiom(_) | ConstantInfo::Quot(_) => {}
+            // Mutual inductives and recursors have their own visibility rules.
+            ConstantInfo::Induct(_) | ConstantInfo::Ctor(_) | ConstantInfo::Rec(_) => return,
+        }
+        self.wf_stack.push(decl.header().ty);
+        self.wf_seen.clear();
+        crate::analysis::visit_constants(arena, &mut self.wf_stack, &mut self.wf_seen, |id| {
+            let idx = id.0 as usize;
+            if state.get(idx) == Some(&0) {
+                pending.push(idx);
+            }
+        });
+        // One constant may appear with many different universe arguments.
+        pending.sort_unstable();
+        pending.dedup();
+    }
+
+    /// Reset ephemeral state and release the bounded arithmetic window.
+    /// Keep `perm_whnf` and `CoUnfoldTable` alive across declarations.
     #[inline(always)]
     pub fn reset_for_decl(&mut self) {
         self.lctx.clear();
@@ -159,6 +195,7 @@ struct KernelKHook<'b, 'a> {
     infer_only_cache: &'b mut GenMap<ExprId, ExprId>,
     defeq_cache: &'b mut GenMap<(ExprId, ExprId), u8>,
     adaptive: &'b mut AdaptiveCtrl,
+    vm_stats: &'b mut VmStats,
     visible_limit: usize,
     verified_bitmap: Option<&'a [u64]>,
     allow_forward_unsafe: bool,
@@ -214,7 +251,7 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
             wf_seen: GenSet::with_capacity(0),
             wf_stack: Vec::new(),
             vm_caches: core::mem::replace(caches, VmCaches::placeholder()),
-            vm_stats: VmStats::default(),
+            vm_stats: *self.vm_stats,
             adaptive: core::mem::take(self.adaptive),
         };
 
@@ -249,6 +286,7 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
         *self.defeq_cache = temp.defeq_cache;
         *caches = temp.vm_caches;
         *self.adaptive = temp.adaptive;
+        *self.vm_stats = temp.vm_stats;
         Ok(result)
     }
 
@@ -281,7 +319,7 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
             wf_seen: GenSet::with_capacity(0),
             wf_stack: Vec::new(),
             vm_caches: core::mem::replace(caches, VmCaches::placeholder()),
-            vm_stats: VmStats::default(),
+            vm_stats: *self.vm_stats,
             adaptive: core::mem::take(self.adaptive),
         };
 
@@ -316,6 +354,7 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
         *self.defeq_cache = temp.defeq_cache;
         *caches = temp.vm_caches;
         *self.adaptive = temp.adaptive;
+        *self.vm_stats = temp.vm_stats;
         Ok(result)
     }
 }
@@ -387,7 +426,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
 
     #[cold]
     fn current_name(&self) -> String {
-        self.arena.format_name(self.current_name_id)
+        diagnostic_name(self.arena, self.current_name_id)
     }
 
     fn check_k_inner(
@@ -502,6 +541,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
     }
 
     fn run_vm_whnf(&mut self, expr: ExprId, unfold_defs: bool) -> Result<ExprId, KernelError> {
+        self.scratch.vm_stats.whnf_calls += 1;
         // 1-cycle zero-divisor leaf check: skip GenMap hashing & Vm construction entirely!
         let node = self.arena.expr_node(expr);
         if node.is_whnf_leaf() {
@@ -517,31 +557,12 @@ impl<'a, 's> TypeChecker<'a, 's> {
             return Ok(expr);
         }
 
-        if unfold_defs {
-            if !expr.is_scratch() {
-                let (hit, probes) = self.scratch.vm_caches.perm_whnf.get_instrumented(expr);
-                self.scratch.vm_caches.win_lookups += 1;
-                self.scratch.vm_caches.win_probes += probes as u64;
-                if let Some(cached) = hit {
-                    self.scratch.vm_caches.win_perm_hits += 1;
-                    return Ok(cached);
-                }
-            }
-            let (hit, probes) = self.scratch.vm_caches.whnf.get_instrumented(expr);
-            self.scratch.vm_caches.win_lookups += 1;
-            self.scratch.vm_caches.win_probes += probes as u64;
-            if let Some(cached) = hit {
-                self.scratch.vm_caches.win_scratch_hits += 1;
-                return Ok(cached);
-            }
-        } else {
-            let (hit, probes) = self.scratch.vm_caches.whnf_core.get_instrumented(expr);
-            self.scratch.vm_caches.win_lookups += 1;
-            self.scratch.vm_caches.win_probes += probes as u64;
-            if let Some(cached) = hit {
-                self.scratch.vm_caches.win_scratch_hits += 1;
-                return Ok(cached);
-            }
+        if let Some(hit) = self
+            .scratch
+            .vm_caches
+            .probe_whnf_cache(self.arena, expr, unfold_defs)
+        {
+            return Ok(hit);
         }
 
         let orig = expr;
@@ -566,6 +587,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 infer_only_cache: &mut self.scratch.infer_only_cache,
                 defeq_cache: &mut self.scratch.defeq_cache,
                 adaptive: &mut self.scratch.adaptive,
+                vm_stats: &mut self.scratch.vm_stats,
                 visible_limit: self.visible_limit,
                 verified_bitmap: self.verified_bitmap,
                 allow_forward_unsafe: self.allow_forward_unsafe,
@@ -575,7 +597,9 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 depth: self.depth + 1,
                 eta_depth: self.eta_depth,
             };
-            let next = if unfold_defs {
+            let next = if cur == orig {
+                vm.whnf_after_miss(self.arena, cur, unfold_defs, &mut khook)
+            } else if unfold_defs {
                 vm.whnf_with_k(self.arena, cur, &mut khook)
             } else {
                 vm.whnf_core_with_k(self.arena, cur, &mut khook)
@@ -617,27 +641,25 @@ impl<'a, 's> TypeChecker<'a, 's> {
         let s = vm.stats;
         let _ = vm;
         self.add_vm_stats(s);
-        if let Ok(res) = result {
-            if unfold_defs {
-                if !orig.is_scratch()
-                    && !res.is_scratch()
-                    && !node.has_fvar()
-                    && !node.has_loose_bvars()
-                {
-                    self.scratch.vm_caches.perm_whnf.insert(orig, res);
-                } else {
-                    self.scratch.vm_caches.whnf.insert(orig, res);
-                }
-            } else {
-                self.scratch.vm_caches.whnf_core.insert(orig, res);
-            }
+        // The VM has already cached the initial result. Only a local let
+        // expansion can change it.
+        if cur != orig
+            && let Ok(res) = result
+        {
+            self.scratch
+                .vm_caches
+                .store_whnf_cache(self.arena, orig, res, unfold_defs);
         }
         result
     }
 
     #[inline(always)]
     fn add_vm_stats(&mut self, s: VmStats) {
+        self.scratch.vm_stats.whnf_calls += s.whnf_calls;
+        self.scratch.vm_stats.rewrite_hits += s.rewrite_hits;
         self.scratch.vm_stats.bytecode_steps += s.bytecode_steps;
+        self.scratch.vm_stats.lazy_steps += s.lazy_steps;
+        self.scratch.vm_stats.lazy_fallback_steps += s.lazy_fallback_steps;
         self.scratch.vm_stats.bytecode_calls += s.bytecode_calls;
         self.scratch.vm_stats.nat_fast_ops += s.nat_fast_ops;
         self.scratch.vm_stats.rec_reductions += s.rec_reductions;
@@ -1439,6 +1461,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     infer_only_cache: &mut self.scratch.infer_only_cache,
                     defeq_cache: &mut self.scratch.defeq_cache,
                     adaptive: &mut self.scratch.adaptive,
+                    vm_stats: &mut self.scratch.vm_stats,
                     visible_limit: self.visible_limit,
                     verified_bitmap: self.verified_bitmap,
                     allow_forward_unsafe: self.allow_forward_unsafe,
@@ -1448,14 +1471,72 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     depth: self.depth + 1,
                     eta_depth: self.eta_depth,
                 };
-                let unfolded = vm.unfold_def_step(self.arena, id, &lvls, &args, &mut khook)?;
+                let unfolded = vm.unfold_def_step(self.arena, id, &lvls, &args, &mut khook);
                 self.fuel = vm.fuel;
                 let s = vm.stats;
                 let _ = vm;
                 self.add_vm_stats(s);
-                Ok(unfolded.unwrap_or(e))
+                Ok(unfolded?.unwrap_or(e))
             }
             _ => Ok(e),
+        }
+    }
+
+    // Congruence can force an argument that the selected case discards. Only
+    // change the order for a saturated function of the form λ …, rec … #i.
+    fn splits_on_parameter(&self, id: ConstId, arity: usize) -> bool {
+        if self.meta.get(id) & (CM_KIND_MASK | lbc_isa::CM_IS_NAT_BUILTIN) != CM_KIND_DEF {
+            return false;
+        }
+        let Some(ConstantInfo::Def(def)) = self.get_decl(id) else {
+            return false;
+        };
+        let mut body = def.value;
+        for _ in 0..arity {
+            let ExprKind::Lam { body: inner, .. } = self.arena.expr_kind(body) else {
+                return false;
+            };
+            body = inner;
+        }
+        let ExprKind::App { mut fn_expr, arg } = self.arena.expr_kind(body) else {
+            return false;
+        };
+        if self.arena.expr_node(arg).tag != ExprTag::BVar {
+            return false;
+        }
+        let mut prefix = 0;
+        while let ExprKind::App { fn_expr: f, .. } = self.arena.expr_kind(fn_expr) {
+            fn_expr = f;
+            prefix += 1;
+        }
+        let ExprKind::Const { id, .. } = self.arena.expr_kind(fn_expr) else {
+            return false;
+        };
+        matches!(self.get_decl(id), Some(ConstantInfo::Rec(r))
+            if !r.k && r.num_minors > 1 && r.major_idx() == prefix)
+    }
+
+    // The two calls may share a very expensive discriminant. Spend at most
+    // 128 units across both sides and charge even a failed probe. Only exact
+    // identity after ordinary delta/iota reduction can settle the comparison.
+    fn same_case_result(&mut self, t: ExprId, s: ExprId) -> Result<bool, KernelError> {
+        const LIMIT: u64 = 128;
+        if self.fuel < 2 * LIMIT {
+            return Ok(false);
+        }
+        let reserved = self.fuel - LIMIT;
+        self.fuel = LIMIT;
+        let result = (|| {
+            let left = self.unfold_one(t)?;
+            let left = self.whnf_core(left)?;
+            let right = self.unfold_one(s)?;
+            Ok(left == self.whnf_core(right)?)
+        })();
+        let exhausted = self.fuel == 0;
+        self.fuel += reserved;
+        match result {
+            Err(KernelError::Vm { err: VmError::OutOfFuel, .. }) if exhausted => Ok(false),
+            other => other,
         }
     }
 
@@ -1555,6 +1636,14 @@ impl<'a, 's> TypeChecker<'a, 's> {
         } else {
             (heap_t.as_slice(), heap_s.as_slice())
         };
+        if arity >= 2
+            && ta != sa
+            && let ExprKind::Const { id, .. } = self.arena.expr_kind(th)
+            && self.splits_on_parameter(id, arity)
+            && self.same_case_result(t, s)?
+        {
+            return Ok(EqualityStep::Done(true));
+        }
         // Arguments are stored last-to-first. Compare the prefix in binder
         // order and leave the final argument to the caller's work stack.
         for i in (1..arity).rev() {
@@ -2317,7 +2406,7 @@ pub(crate) fn register_names(
         let name = decl.header().name;
         let id = ConstId(i as u32);
         if names.get(name).is_some_and(|prev| prev != id) {
-            return Err(KernelError::DuplicateDeclaration(arena.format_name(name)));
+            return Err(KernelError::DuplicateDeclaration(diagnostic_name(arena, name)));
         }
         names.insert(name, id);
         inductive::check_rec_slot(arena, decls, names, decl)?;
@@ -2354,7 +2443,7 @@ pub fn verify_decl_in_scratch(
             Err(mut err) => {
                 if let KernelError::Vm { const_name, .. } = &mut err
                     && const_name.is_empty() {
-                        *const_name = tc.arena.format_name(decl.header().name);
+                        *const_name = diagnostic_name(tc.arena, decl.header().name);
                     }
                 Err(err)
             }
@@ -2442,6 +2531,7 @@ pub fn verify_all_topological<F: FnMut(&Arena, usize)>(
     let mut state: Vec<u8> = alloc::vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = verified
     let mut verified_bits: Vec<u64> = alloc::vec![0u64; n.div_ceil(64) + 1];
     let mut stack: Vec<usize> = Vec::with_capacity(64);
+    let mut pending = Vec::new();
     let mut count = 0usize;
 
     for root in 0..n {
@@ -2454,7 +2544,15 @@ pub fn verify_all_topological<F: FnMut(&Arena, usize)>(
                 stack.pop();
                 continue;
             }
-            state[cur] = 1;
+            if state[cur] == 0 {
+                state[cur] = 1;
+                scratch.collect_pending_refs(arena, &decls[cur], &state, &mut pending);
+                if !pending.is_empty() {
+                    // Keep siblings unseen until popped so they can depend on each other.
+                    stack.extend(pending.drain(..).rev());
+                    continue;
+                }
+            }
             match verify_decl_with_bitmap(
                 arena,
                 decls,

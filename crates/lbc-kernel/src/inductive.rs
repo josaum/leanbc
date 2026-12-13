@@ -1,5 +1,5 @@
 use crate::checker::TypeChecker;
-use crate::error::KernelError;
+use crate::error::{KernelError, diagnostic_name};
 use crate::level;
 use alloc::vec::Vec;
 use lbc_isa::{
@@ -16,20 +16,20 @@ pub fn verify_inductive<'a>(
 ) -> Result<(), KernelError> {
     if ind.all.is_empty() || !ind.all.contains(&ind.header.id) {
         return Err(KernelError::InvalidInductive {
-            name: tc.arena.format_name(ind.header.name),
+            name: diagnostic_name(tc.arena, ind.header.name),
             reason: "inductive `all` group must be non-empty and contain self",
         });
     }
     for &mid in &ind.all {
         let Some(ConstantInfo::Induct(m_ind)) = tc.get_decl(mid) else {
             return Err(KernelError::InvalidInductive {
-                name: tc.arena.format_name(ind.header.name),
+                name: diagnostic_name(tc.arena, ind.header.name),
                 reason: "inductive `all` entry does not reference an InductiveVal",
             });
         };
         if m_ind.all != ind.all || m_ind.num_params != ind.num_params {
             return Err(KernelError::InvalidInductive {
-                name: tc.arena.format_name(ind.header.name),
+                name: diagnostic_name(tc.arena, ind.header.name),
                 reason: "mutual inductive group mismatch",
             });
         }
@@ -59,7 +59,7 @@ pub fn verify_inductive<'a>(
             _ => {
                 tc.truncate_lctx(saved_lctx);
                 return Err(KernelError::InvalidInductive {
-                    name: tc.arena.format_name(ind.header.name),
+                    name: diagnostic_name(tc.arena, ind.header.name),
                     reason: "inductive type has fewer Pi binders than num_params + num_indices",
                 });
             }
@@ -71,7 +71,7 @@ pub fn verify_inductive<'a>(
         _ => {
             tc.truncate_lctx(saved_lctx);
             return Err(KernelError::InvalidInductive {
-                name: tc.arena.format_name(ind.header.name),
+                name: diagnostic_name(tc.arena, ind.header.name),
                 reason: "inductive type does not end in a Sort",
             });
         }
@@ -87,14 +87,14 @@ pub fn verify_inductive<'a>(
         let Some(ConstantInfo::Ctor(cval)) = tc.get_decl(ctor_id) else {
             tc.allowed_mutual = None;
             return Err(KernelError::InvalidInductive {
-                name: tc.arena.format_name(ind.header.name),
+                name: diagnostic_name(tc.arena, ind.header.name),
                 reason: "missing constructor declaration",
             });
         };
         if cval.induct != ind.header.id || cval.cidx != expected_cidx as u32 {
             tc.allowed_mutual = None;
             return Err(KernelError::InvalidInductive {
-                name: tc.arena.format_name(ind.header.name),
+                name: diagnostic_name(tc.arena, ind.header.name),
                 reason: "constructor induct/cidx mismatch",
             });
         }
@@ -103,7 +103,7 @@ pub fn verify_inductive<'a>(
         {
             tc.allowed_mutual = None;
             return Err(KernelError::InvalidInductive {
-                name: tc.arena.format_name(ind.header.name),
+                name: diagnostic_name(tc.arena, ind.header.name),
                 reason: "constructor num_params or level_params mismatch",
             });
         }
@@ -144,7 +144,7 @@ fn verify_constructor(
             _ => {
                 tc.truncate_lctx(saved);
                 return Err(KernelError::InvalidInductive {
-                    name: tc.arena.format_name(cval.header.name),
+                    name: diagnostic_name(tc.arena, cval.header.name),
                     reason: "constructor has fewer binders than num_params",
                 });
             }
@@ -167,8 +167,8 @@ fn verify_constructor(
                 {
                     tc.truncate_lctx(saved);
                     return Err(KernelError::NonStrictlyPositive {
-                        induct: tc.arena.format_name(ind.header.name),
-                        ctor: tc.arena.format_name(cval.header.name),
+                        induct: diagnostic_name(tc.arena, ind.header.name),
+                        ctor: diagnostic_name(tc.arena, cval.header.name),
                     });
                 }
                 if !ind_is_prop {
@@ -177,7 +177,7 @@ fn verify_constructor(
                     if !level::is_geq(tc.arena, ind_sort, field_sort) {
                         tc.truncate_lctx(saved);
                         return Err(KernelError::InvalidInductive {
-                            name: tc.arena.format_name(cval.header.name),
+                            name: diagnostic_name(tc.arena, cval.header.name),
                             reason: "constructor field universe exceeds inductive universe",
                         });
                     }
@@ -188,7 +188,7 @@ fn verify_constructor(
             _ => {
                 tc.truncate_lctx(saved);
                 return Err(KernelError::InvalidInductive {
-                    name: tc.arena.format_name(cval.header.name),
+                    name: diagnostic_name(tc.arena, cval.header.name),
                     reason: "constructor has fewer binders than num_fields",
                 });
             }
@@ -204,7 +204,7 @@ fn verify_constructor(
     if !head_ok || args.len() != (ind.num_params + ind.num_indices) as usize {
         tc.truncate_lctx(saved);
         return Err(KernelError::InvalidInductive {
-            name: tc.arena.format_name(cval.header.name),
+            name: diagnostic_name(tc.arena, cval.header.name),
             reason: "constructor result type does not match inductive head/arity",
         });
     }
@@ -212,7 +212,7 @@ fn verify_constructor(
         if !tc.is_def_eq(args[i], pfv)? {
             tc.truncate_lctx(saved);
             return Err(KernelError::InvalidInductive {
-                name: tc.arena.format_name(cval.header.name),
+                name: diagnostic_name(tc.arena, cval.header.name),
                 reason: "constructor result parameter mismatch",
             });
         }
@@ -348,20 +348,20 @@ pub fn verify_recursor<'a>(
 ) -> Result<(), KernelError> {
     if rec.all.is_empty() {
         return Err(KernelError::InvalidRecursor {
-            name: tc.arena.format_name(rec.header.name),
+            name: diagnostic_name(tc.arena, rec.header.name),
             reason: "recursor `all` list is empty",
         });
     }
     if rec.num_motives == 0 {
         return Err(KernelError::InvalidRecursor {
-            name: tc.arena.format_name(rec.header.name),
+            name: diagnostic_name(tc.arena, rec.header.name),
             reason: "recursor must have at least one motive",
         });
     }
     for &mid in &rec.all {
         if !matches!(tc.get_decl(mid), Some(ConstantInfo::Induct(_))) {
             return Err(KernelError::InvalidRecursor {
-                name: tc.arena.format_name(rec.header.name),
+                name: diagnostic_name(tc.arena, rec.header.name),
                 reason: "recursor `all` entry does not reference an InductiveVal",
             });
         }
@@ -396,7 +396,7 @@ pub fn check_rec_slot(
         && arena.get_str(s) == "rec"
         && matches!(lookup(parent), Some(ConstantInfo::Induct(_)))
     {
-        return Err(KernelError::DuplicateDeclaration(arena.format_name(name)));
+        return Err(KernelError::DuplicateDeclaration(diagnostic_name(arena, name)));
     }
     if matches!(decl, ConstantInfo::Induct(_))
         && let Some(s) = arena.lookup_str("rec")
@@ -404,7 +404,7 @@ pub fn check_rec_slot(
         && let Some(existing) = lookup(rec)
         && !matches!(existing, ConstantInfo::Rec(_))
     {
-        return Err(KernelError::DuplicateDeclaration(arena.format_name(rec)));
+        return Err(KernelError::DuplicateDeclaration(diagnostic_name(arena, rec)));
     }
     Ok(())
 }
@@ -476,7 +476,7 @@ fn verify_recursor_inner<'a>(
             _ => {
                 tc.truncate_lctx(saved);
                 return Err(KernelError::InvalidRecursor {
-                    name: tc.arena.format_name(rec.header.name),
+                    name: diagnostic_name(tc.arena, rec.header.name),
                     reason: "recursor type has fewer binders than major_idx + 1",
                 });
             }
@@ -494,7 +494,7 @@ fn verify_recursor_inner<'a>(
     {
         tc.truncate_lctx(saved);
         return Err(KernelError::InvalidRecursor {
-            name: tc.arena.format_name(rec.header.name),
+            name: diagnostic_name(tc.arena, rec.header.name),
             reason: "recursor conclusion head is not one of its motives",
         });
     }
@@ -506,7 +506,7 @@ fn verify_recursor_inner<'a>(
         _ => {
             tc.truncate_lctx(saved);
             return Err(KernelError::InvalidRecursor {
-                name: tc.arena.format_name(rec.header.name),
+                name: diagnostic_name(tc.arena, rec.header.name),
                 reason: "recursor major premise is not an inductive type",
             });
         }
@@ -514,7 +514,7 @@ fn verify_recursor_inner<'a>(
     let Some(ConstantInfo::Induct(major_ind)) = tc.get_decl(major_ind_id) else {
         tc.truncate_lctx(saved);
         return Err(KernelError::InvalidRecursor {
-            name: tc.arena.format_name(rec.header.name),
+            name: diagnostic_name(tc.arena, rec.header.name),
             reason: "recursor major premise does not refer to an InductiveVal",
         });
     };
@@ -529,14 +529,14 @@ fn verify_recursor_inner<'a>(
     if !valid_name {
         tc.truncate_lctx(saved);
         return Err(KernelError::InvalidRecursor {
-            name: tc.arena.format_name(rec.header.name),
+            name: diagnostic_name(tc.arena, rec.header.name),
             reason: "recursor name or mutual group does not match its inductive",
         });
     }
     if major_args.len() != (major_ind.num_params + major_ind.num_indices) as usize {
         tc.truncate_lctx(saved);
         return Err(KernelError::InvalidRecursor {
-            name: tc.arena.format_name(rec.header.name),
+            name: diagnostic_name(tc.arena, rec.header.name),
             reason: "recursor major premise arity mismatch",
         });
     }
@@ -545,7 +545,7 @@ fn verify_recursor_inner<'a>(
     if rec.rules.len() != major_ind.ctors.len() {
         tc.truncate_lctx(saved);
         return Err(KernelError::InvalidRecursor {
-            name: tc.arena.format_name(rec.header.name),
+            name: diagnostic_name(tc.arena, rec.header.name),
             reason: "recursor rule count does not match constructor count of major inductive",
         });
     }
@@ -553,7 +553,7 @@ fn verify_recursor_inner<'a>(
         if !rec.rules.iter().any(|r| r.ctor == ctor_id) {
             tc.truncate_lctx(saved);
             return Err(KernelError::InvalidRecursor {
-                name: tc.arena.format_name(rec.header.name),
+                name: diagnostic_name(tc.arena, rec.header.name),
                 reason: "recursor is missing a computation rule for a constructor",
             });
         }
@@ -578,7 +578,7 @@ fn verify_recursor_inner<'a>(
         if !ind_is_strictly_prop || !single_zero_field {
             tc.truncate_lctx(saved);
             return Err(KernelError::InvalidRecursor {
-                name: tc.arena.format_name(rec.header.name),
+                name: diagnostic_name(tc.arena, rec.header.name),
                 reason: "K-like reduction claimed on non-K-eligible inductive",
             });
         }
@@ -590,7 +590,7 @@ fn verify_recursor_inner<'a>(
         if !level::is_zero(tc.arena, res_sort) {
             tc.truncate_lctx(saved);
             return Err(KernelError::PropEliminationForbidden {
-                const_name: tc.arena.format_name(rec.header.name),
+                const_name: diagnostic_name(tc.arena, rec.header.name),
                 detail: "non-subsingleton Prop (or Sort-0-specializable) inductive cannot eliminate into Type",
             });
         }
@@ -616,14 +616,14 @@ fn verify_recursor_inner<'a>(
         let Some(ConstantInfo::Ctor(cval)) = tc.get_decl(rule.ctor) else {
             tc.truncate_lctx(saved);
             return Err(KernelError::InvalidRecursor {
-                name: tc.arena.format_name(rec.header.name),
+                name: diagnostic_name(tc.arena, rec.header.name),
                 reason: "recursor rule references unknown constructor",
             });
         };
         if cval.induct != major_ind_id || cval.num_fields != rule.nfields {
             tc.truncate_lctx(saved);
             return Err(KernelError::InvalidRecursor {
-                name: tc.arena.format_name(rec.header.name),
+                name: diagnostic_name(tc.arena, rec.header.name),
                 reason: "recursor rule ctor parent or nfields mismatch",
             });
         }
@@ -639,7 +639,7 @@ fn verify_recursor_inner<'a>(
                 tc.truncate_lctx(rule_saved);
                 tc.truncate_lctx(saved);
                 return Err(KernelError::InvalidRecursor {
-                    name: tc.arena.format_name(rec.header.name),
+                    name: diagnostic_name(tc.arena, rec.header.name),
                     reason: "malformed constructor parameter telescope in recursor rule",
                 });
             }
@@ -658,7 +658,7 @@ fn verify_recursor_inner<'a>(
                 tc.truncate_lctx(rule_saved);
                 tc.truncate_lctx(saved);
                 return Err(KernelError::InvalidRecursor {
-                    name: tc.arena.format_name(rec.header.name),
+                    name: diagnostic_name(tc.arena, rec.header.name),
                     reason: "malformed constructor field telescope in recursor rule",
                 });
             }
@@ -701,7 +701,7 @@ fn verify_recursor_inner<'a>(
                         tc.truncate_lctx(rule_saved);
                         tc.truncate_lctx(saved);
                         return Err(KernelError::InvalidRecursor {
-                            name: tc.arena.format_name(rec.header.name),
+                            name: diagnostic_name(tc.arena, rec.header.name),
                             reason: "recursor rule RHS binder domain type mismatch",
                         });
                     }
@@ -711,7 +711,7 @@ fn verify_recursor_inner<'a>(
                     tc.truncate_lctx(rule_saved);
                     tc.truncate_lctx(saved);
                     return Err(KernelError::InvalidRecursor {
-                        name: tc.arena.format_name(rec.header.name),
+                        name: diagnostic_name(tc.arena, rec.header.name),
                         reason: "recursor rule RHS has insufficient arity",
                     });
                 }
@@ -722,7 +722,7 @@ fn verify_recursor_inner<'a>(
             tc.truncate_lctx(rule_saved);
             tc.truncate_lctx(saved);
             return Err(KernelError::InvalidRecursor {
-                name: tc.arena.format_name(rec.header.name),
+                name: diagnostic_name(tc.arena, rec.header.name),
                 reason: "recursor rule RHS type does not match recursor result type",
             });
         }

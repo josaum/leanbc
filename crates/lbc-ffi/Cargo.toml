@@ -13,5 +13,5 @@ analyze = ["dep:lbc-analyze"]
 
 [dependencies]
 lbc-isa = { path = "../lbc-isa" }
-lbc-kernel = { path = "../lbc-kernel" }
+lbc-kernel = { path = "../lbc-kernel", default-features = false }
 lbc-analyze = { path = "../lbc-analyze", default-features = false, optional = true }

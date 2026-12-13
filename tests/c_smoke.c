@@ -85,6 +85,16 @@ int main(int argc, char **argv) {
         ok = 0;
     }
 
+    /* A failed attempt invalidates all digests. The session remains usable. */
+    if (lbc_session_verify_lbc(sess, NULL, 0, NULL) != 3 ||
+        lbc_session_digest_count(sess) != 0 ||
+        lbc_session_get_digest(sess, 0, &d_oob) != 1 ||
+        lbc_session_verify_lbc(sess, buf, (size_t)sz, NULL) != 0 ||
+        lbc_session_digest_count(sess) != digest_count) {
+        fprintf(stderr, "session did not recover cleanly from null input\n");
+        ok = 0;
+    }
+
     lbc_session_free(sess);
     free(buf);
 

@@ -115,10 +115,12 @@ pub extern "C" fn lbc_session_new() -> *mut LbcSession {
     }))
 }
 
-/// Verify an in-memory `.lbc` buffer using a reusable `LbcSession` workspace (zero cache reallocs).
+/// Verify an in-memory `.lbc` buffer using a reusable workspace. Digests become
+/// available only after the entire bundle passes. Any error invalidates them.
 ///
 /// # Safety
-/// `session` must come from `lbc_session_new()`; `ptr` must point to `len` readable bytes.
+/// Non-null pointers must denote an exclusive live session from `lbc_session_new()`,
+/// `len` readable input bytes and a writable result respectively.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn lbc_session_verify_lbc(
     session: *mut LbcSession,
@@ -126,6 +128,11 @@ pub unsafe extern "C" fn lbc_session_verify_lbc(
     len: usize,
     out: *mut LbcVerifyResult,
 ) -> u32 {
+    // Invalidate the previous bundle even when the caller supplies a null input.
+    #[cfg(feature = "analyze")]
+    if let Some(sess) = unsafe { session.as_mut() } {
+        sess.corpus.clear();
+    }
     if session.is_null() || ptr.is_null() {
         if !out.is_null() {
             unsafe {
@@ -141,17 +148,21 @@ pub unsafe extern "C" fn lbc_session_verify_lbc(
     let bytes = unsafe { slice::from_raw_parts(ptr, len) };
     #[cfg(feature = "analyze")]
     let res = {
-        sess.corpus.clear();
         let corpus = &mut sess.corpus;
         let analyzer = &mut sess.analyzer;
-        LbcStreamSession::verify_lbc_slice_with_scratch_cb(
+        let result = LbcStreamSession::verify_lbc_slice_with_scratch_cb(
             bytes,
             &mut sess.scratch,
             VerifyOptions::default(),
             |arena, decls, wk, i| {
                 analyzer.analyze_and_record(arena, wk, corpus, &decls[i]);
             },
-        )
+        );
+        if result.is_err() {
+            // The callback may already have recorded a verified prefix.
+            corpus.clear();
+        }
+        result
     };
     #[cfg(not(feature = "analyze"))]
     let res = LbcStreamSession::verify_lbc_slice_with_scratch(
@@ -162,7 +173,7 @@ pub unsafe extern "C" fn lbc_session_verify_lbc(
     fill_result(res, out)
 }
 
-/// Number of per-declaration interpretive digests recorded by the last `lbc_session_verify_lbc` call.
+/// Number of digests from the last call, or zero if that call failed.
 /// Returns `0` if `session` is null or if `lbc-ffi` was built without the `analyze` feature.
 ///
 /// # Safety
@@ -306,7 +317,7 @@ mod tests {
     use lbc_isa::decl::{AxiomVal, ConstantHeader, TheoremVal};
     use lbc_isa::{BinderInfo, Bundle, ConstantInfo};
 
-    fn bundle_a_bytes() -> Vec<u8> {
+    fn bundle_a_bytes(valid_proof: bool) -> Vec<u8> {
         let mut b = Bundle::new();
         let prop = b.arena.mk_sort(b.arena.lvl_zero());
         let p_id = ConstId(0);
@@ -339,7 +350,7 @@ mod tests {
                 level_params: vec![],
                 ty: p_c,
             },
-            value: hp_c,
+            value: if valid_proof { hp_c } else { p_c },
         }));
         b.encode()
     }
@@ -369,8 +380,36 @@ mod tests {
     }
 
     #[test]
+    fn failed_verification_withholds_partial_and_previous_digests() {
+        let good = bundle_a_bytes(true);
+        // Two valid axioms precede the final theorem with a bad proof.
+        let bad = bundle_a_bytes(false);
+        let sess = lbc_session_new();
+        let mut result = LbcVerifyResult::default();
+        let mut digest = LbcDeclDigestFfi::default();
+        unsafe {
+            for (ptr, len, status) in [
+                (bad.as_ptr(), bad.len(), 2),
+                (good.as_ptr(), 1, 1),
+                (core::ptr::null(), 0, 3),
+            ] {
+                assert_eq!(lbc_session_verify_lbc(sess, good.as_ptr(), good.len(), &mut result), 0);
+                assert_eq!(lbc_session_digest_count(sess), 3);
+                assert_eq!(lbc_session_verify_lbc(sess, ptr, len, &mut result), status);
+                assert_eq!(result.status, status);
+                assert_eq!(result.decls_verified, 0);
+                assert_eq!(lbc_session_digest_count(sess), 0);
+                assert_eq!(lbc_session_get_digest(sess, 0, &mut digest), 1);
+                assert!((*sess).corpus.dep_pool.is_empty());
+                assert!((*sess).corpus.custom_axioms.is_empty());
+            }
+            lbc_session_free(sess);
+        }
+    }
+
+    #[test]
     fn session_reuse_clears_taint_reuses_corpus_buffers_and_guards_nulls() {
-        let a = bundle_a_bytes();
+        let a = bundle_a_bytes(true);
         let b = bundle_b_axiom_free_bytes();
         let sess = lbc_session_new();
         assert!(!sess.is_null());

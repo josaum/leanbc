@@ -302,80 +302,104 @@ impl IndexTable {
     }
 }
 
-/// Generation-stamped open-addressed hash table for `ScratchArena` so `apoptosis()`
-/// clears the entire scratch hash-cons table in O(1) (1 integer increment, zero writes!).
+/// Scratch expressions are dense and start at zero in every generation. Each
+/// bucket holds a 24-bit generation, an 8-bit fingerprint and a 32-bit index.
+/// Only the generation determines vacancy. Fingerprint matches still require
+/// exact expression equality, including any payload in scratch_extra.
 #[derive(Clone, Debug)]
 struct GenIndexTable {
-    buckets: Vec<(u32, u32)>, // (gen_id, idx)
-    len: usize,
-    gen_id: u32,
+    buckets: Vec<(u32, u32)>,
+    active: usize,
+    generation: u32,
 }
 
 impl GenIndexTable {
+    const GEN_MASK: u32 = 0x00ff_ffff;
+
     fn new() -> Self {
         Self {
             buckets: vec![(0, 0); 256],
-            len: 0,
-            gen_id: 1,
+            active: 256,
+            generation: 1,
         }
     }
 
     #[inline(always)]
     fn clear(&mut self) {
-        self.len = 0;
-        self.gen_id = self.gen_id.wrapping_add(1);
-        if self.gen_id == 0 {
+        // After a huge declaration, keep the allocation but concentrate the
+        // next declaration's probes in the first 128 KiB until it needs more.
+        self.active = self.buckets.len().min(16_384);
+        self.advance_generation();
+    }
+
+    fn advance_generation(&mut self) {
+        self.generation += 1;
+        if self.generation > Self::GEN_MASK {
             self.buckets.fill((0, 0));
-            self.gen_id = 1;
+            self.generation = 1;
         }
     }
 
     #[inline]
-    fn find(&self, hash: u32, mut eq: impl FnMut(u32) -> bool) -> Option<u32> {
-        if self.buckets.is_empty() {
-            return None;
-        }
-        let mask = self.buckets.len() - 1;
-        let g = self.gen_id;
-        let mut slot = (hash as usize) & mask;
+    fn stamp(&self, hash: u32) -> u32 {
+        self.generation | (hash & !Self::GEN_MASK)
+    }
+
+    /// Probe only once on misses. Return an existing match or reserve the next
+    /// scratch index in the first vacant slot.
+    #[inline]
+    fn find_or_reserve(
+        &mut self,
+        hash: u32,
+        exprs: &[ExprNode],
+        mut eq: impl FnMut(u32) -> bool,
+    ) -> Option<u32> {
+        let mask = self.active - 1;
+        let key = self.stamp(hash);
+        let mut slot = hash as usize & mask;
         loop {
-            let (eg, entry) = self.buckets[slot];
-            if eg != g {
-                return None;
+            let (stamp, entry) = self.buckets[slot];
+            if stamp & Self::GEN_MASK != self.generation {
+                break;
             }
-            if eq(entry) {
+            if stamp == key && eq(entry) {
                 return Some(entry);
             }
             slot = (slot + 1) & mask;
         }
+        // The fingerprint filters most collisions even at 80% occupancy.
+        if exprs.len() >= self.active - self.active / 5 {
+            self.grow(exprs);
+            slot = self.vacant(hash);
+        }
+        // Reusing an allocation during growth advances the generation.
+        self.buckets[slot] = (self.stamp(hash), exprs.len() as u32);
+        None
     }
 
-    fn insert(&mut self, hash: u32, idx: u32, mut get_hash: impl FnMut(u32) -> u32) {
-        if (self.len + 1) * 10 >= self.buckets.len() * 6 {
-            let new_cap = self.buckets.len() * 2;
-            let g = self.gen_id;
-            let mut new_buckets = vec![(0, 0); new_cap];
-            let mask = new_cap - 1;
-            for &(eg, entry) in &self.buckets {
-                if eg == g {
-                    let h = get_hash(entry);
-                    let mut slot = (h as usize) & mask;
-                    while new_buckets[slot].0 == g {
-                        slot = (slot + 1) & mask;
-                    }
-                    new_buckets[slot] = (g, entry);
-                }
-            }
-            self.buckets = new_buckets;
-        }
-        let mask = self.buckets.len() - 1;
-        let g = self.gen_id;
-        let mut slot = (hash as usize) & mask;
-        while self.buckets[slot].0 == g {
+    fn vacant(&self, hash: u32) -> usize {
+        let mask = self.active - 1;
+        let mut slot = hash as usize & mask;
+        while self.buckets[slot].0 & Self::GEN_MASK == self.generation {
             slot = (slot + 1) & mask;
         }
-        self.buckets[slot] = (g, idx);
-        self.len += 1;
+        slot
+    }
+
+    #[cold]
+    fn grow(&mut self, exprs: &[ExprNode]) {
+        // Rebuild from the contiguous current generation instead of following
+        // randomly ordered pointers through the old table.
+        self.active *= 2;
+        if self.active > self.buckets.len() {
+            self.buckets = vec![(0, 0); self.active];
+        } else {
+            self.advance_generation();
+        }
+        for (idx, node) in exprs.iter().enumerate() {
+            let slot = self.vacant(node.hash);
+            self.buckets[slot] = (self.stamp(node.hash), idx as u32);
+        }
     }
 }
 
@@ -411,6 +435,8 @@ pub struct Arena {
 
     // BigNats
     pub big_nats: Vec<BigNat>,
+    big_table: IndexTable,
+    big_hashes: Vec<u32>,
 
     // Names
     pub names: Vec<NameNode>,
@@ -454,6 +480,8 @@ impl Arena {
             str_spans: Vec::new(),
             str_table: IndexTable::new(),
             big_nats: Vec::new(),
+            big_table: IndexTable::new(),
+            big_hashes: Vec::new(),
             names: Vec::new(),
             name_hashes: Vec::new(),
             name_table: IndexTable::new(),
@@ -515,6 +543,18 @@ impl Arena {
     }
 
     pub fn rebuild_indices(&mut self) {
+        self.big_table.clear();
+        self.big_hashes.clear();
+        for (i, n) in self.big_nats.iter().enumerate() {
+            let hash = Self::hash_big(n);
+            self.big_hashes.push(hash);
+            // A decoded pool can contain duplicate values. Preserve the first
+            // canonical ID without filling a probe chain with identical keys.
+            if self.find_bignat(n, hash).is_none() {
+                self.big_table
+                    .insert(hash, i as u32, |j| self.big_hashes[j as usize]);
+            }
+        }
         self.str_table.clear();
         for i in 0..self.str_spans.len() {
             let (off, len) = self.str_spans[i];
@@ -741,12 +781,39 @@ impl Arena {
 
     // ---- BigNat ----
 
+    // Hash the complete value in four independent lanes. Hashes route the
+    // lookup only. Colliding integers still require exact limb equality.
+    fn hash_big(n: &BigNat) -> u32 {
+        let mut buf = [0];
+        let limbs = n.limbs_as_slice(&mut buf);
+        let mut h = [0x123456789abcdefu64; 4];
+        for (i, &x) in limbs.iter().enumerate() {
+            let a = &mut h[i & 3];
+            *a = (*a ^ x).rotate_left(23).wrapping_mul(0x9e3779b185ebca87);
+        }
+        let mut all = limbs.len() as u64;
+        for a in h {
+            all = (all ^ a).rotate_left(17).wrapping_mul(0x9e3779b185ebca87);
+        }
+        (all ^ (all >> 32)) as u32
+    }
+
+    fn find_bignat(&self, n: &BigNat, hash: u32) -> Option<u32> {
+        self.big_table.find(hash, |i| {
+            self.big_hashes[i as usize] == hash && &self.big_nats[i as usize] == n
+        })
+    }
+
     pub fn intern_bignat(&mut self, n: BigNat) -> BigNatId {
-        if let Some(pos) = self.big_nats.iter().position(|x| x == &n) {
-            return BigNatId(pos as u32);
+        let hash = Self::hash_big(&n);
+        if let Some(i) = self.find_bignat(&n, hash) {
+            return BigNatId(i);
         }
         let id = self.big_nats.len() as u32;
         self.big_nats.push(n);
+        self.big_hashes.push(hash);
+        self.big_table
+            .insert(hash, id, |j| self.big_hashes[j as usize]);
         BigNatId(id)
     }
 
@@ -999,7 +1066,7 @@ impl Arena {
             }
 
         let h = node.hash;
-        if let Some(idx) = self.scratch_table.find(h, |idx| {
+        if let Some(idx) = self.scratch_table.find_or_reserve(h, &self.scratch_exprs, |idx| {
             let existing = self.scratch_exprs[idx as usize];
             if existing.tag != node.tag
                 || existing.flags != node.flags
@@ -1028,9 +1095,6 @@ impl Arena {
         }
         let idx = self.scratch_exprs.len() as u32;
         self.scratch_exprs.push(final_node);
-        let sexprs = &self.scratch_exprs;
-        self.scratch_table
-            .insert(final_node.hash, idx, |i| sexprs[i as usize].hash);
         ExprId::from_scratch(idx)
     }
 
@@ -1043,7 +1107,10 @@ impl Arena {
         }
     }
 
-    #[inline]
+    // Most callers inspect just one tag. Inlining lets the optimizer omit
+    // decoding the other variants. Keep the size-optimized WASM build small.
+    #[cfg_attr(not(target_arch = "wasm32"), inline(always))]
+    #[cfg_attr(target_arch = "wasm32", inline)]
     pub fn expr_kind(&self, id: ExprId) -> ExprKind<'_> {
         let (n, extra) = if id.is_scratch() {
             (
@@ -1399,5 +1466,88 @@ impl crate::fastmap::FastKey for (ExprId, u32) {
 impl fmt::Display for ConstId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "#c{}", self.0)
+    }
+}
+
+#[cfg(test)]
+mod index_tests {
+    use super::*;
+    use crate::Bundle;
+
+    #[test]
+    fn scratch_indices_survive_growth_reuse_and_generation_wrap() {
+        let mut a = Arena::new();
+        let perm = a.mk_sort(LevelId(0));
+        a.enter_scratch();
+        for pass in 0..3 {
+            // Grow past the prefix retained by clear. The next pass grows
+            // within that same allocation and must stamp the triggering entry too.
+            let offset = pass * 30_000;
+            for i in 0..30_000 {
+                let id = a.mk_fvar(offset + i);
+                assert_eq!(id, ExprId::from_scratch(i));
+                assert_eq!(a.mk_fvar(offset + i), id);
+            }
+            for i in (0..30_000).rev() {
+                assert_eq!(a.mk_fvar(offset + i), ExprId::from_scratch(i));
+            }
+            assert_eq!(a.mk_sort(LevelId(0)), perm);
+            if pass == 1 {
+                a.scratch_table.generation = GenIndexTable::GEN_MASK;
+            }
+            assert_eq!(a.apoptosis(), 30_000);
+            if pass == 1 {
+                assert_eq!(a.scratch_table.generation, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn scratch_hash_collision_still_checks_the_payload() {
+        let mut a = Arena::new();
+        a.enter_scratch();
+        let ty = a.mk_sort(LevelId(0));
+        let x = a.mk_fvar(1);
+        let y = a.mk_fvar(2);
+        let make = |a: &mut Arena, body| a.mk_lam(NameId(0), ty, body, BinderInfo::Default);
+        let first = make(&mut a, x);
+        let mut node = a.expr_node(first);
+        node.b = 0;
+        let second = a.intern_expr_raw(node, Some(&[ty.0, y.0]), false);
+        assert_ne!(first, second);
+        assert_eq!(make(&mut a, x), first);
+        assert_eq!(a.intern_expr_raw(node, Some(&[ty.0, y.0]), false), second);
+    }
+
+    #[test]
+    fn equal_fingerprints_keep_distinct_values() {
+        let mut arena = Arena::new();
+        let x = BigNat::from_u64(41_731);
+        let y = BigNat::from_u64(117_977);
+        assert_eq!(Arena::hash_big(&x), Arena::hash_big(&y));
+        let a = arena.intern_bignat(x.clone());
+        let b = arena.intern_bignat(y.clone());
+        assert_ne!(a, b);
+        assert_eq!(arena.intern_bignat(x), a);
+        assert_eq!(arena.intern_bignat(y), b);
+    }
+
+    #[test]
+    fn big_nat_ids_survive_growth_and_bundle_decode() {
+        let mut bundle = Bundle::new();
+        let entries: Vec<_> = (0..1024u64)
+            .map(|i| {
+                let n = BigNat::from_limbs(alloc::vec![i, u64::MAX, i]);
+                let id = bundle.arena.intern_bignat(n.clone());
+                (id, n)
+            })
+            .collect();
+        bundle.arena.big_nats.push(entries[0].1.clone());
+        let mut loaded = Bundle::decode(&bundle.encode()).unwrap();
+        assert_eq!(loaded.arena.big_table.len, entries.len());
+        for (id, n) in entries {
+            assert_eq!(bundle.arena.intern_bignat(n.clone()), id);
+            assert_eq!(loaded.arena.intern_bignat(n), id);
+        }
     }
 }

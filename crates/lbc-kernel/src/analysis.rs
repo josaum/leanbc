@@ -144,45 +144,11 @@ impl StreamAnalysis {
             }
         }
 
-        // Fast iterative DAG sweep propagating exact unbounded axiom & sorryAx bitsets.
-        while let Some(e) = self.stack.pop() {
-            if !self.seen_exprs.insert(e) {
-                continue;
-            }
-            match arena.expr_kind(e) {
-                ExprKind::Const { id, .. } => {
-                    let dep = id.0 as usize;
-                    if bitset_get(&self.axiom_taint, dep) {
-                        uses_any_axiom = true;
-                    }
-                    if bitset_get(&self.sorry_taint, dep) {
-                        uses_sorry = true;
-                    }
-                }
-                ExprKind::App { fn_expr, arg } => {
-                    self.stack.push(fn_expr);
-                    self.stack.push(arg);
-                }
-                ExprKind::Lam {
-                    binder_type, body, ..
-                }
-                | ExprKind::Pi {
-                    binder_type, body, ..
-                } => {
-                    self.stack.push(binder_type);
-                    self.stack.push(body);
-                }
-                ExprKind::Let { ty, val, body, .. } => {
-                    self.stack.push(ty);
-                    self.stack.push(val);
-                    self.stack.push(body);
-                }
-                ExprKind::Proj { struct_expr, .. } => {
-                    self.stack.push(struct_expr);
-                }
-                _ => {}
-            }
-        }
+        visit_constants(arena, &mut self.stack, &mut self.seen_exprs, |id| {
+            let dep = id.0 as usize;
+            uses_any_axiom |= bitset_get(&self.axiom_taint, dep);
+            uses_sorry |= bitset_get(&self.sorry_taint, dep);
+        });
 
         if uses_any_axiom {
             bitset_set(&mut self.axiom_taint, cid);
@@ -204,5 +170,44 @@ impl StreamAnalysis {
     #[inline]
     pub fn decl_uses_any_axiom(&self, cid: ConstId) -> bool {
         bitset_get(&self.axiom_taint, cid.0 as usize)
+    }
+}
+
+/// Walk shared subterms once, with an explicit stack even on deep applications.
+pub(crate) fn visit_constants(
+    arena: &Arena,
+    stack: &mut Vec<ExprId>,
+    seen: &mut GenSet<ExprId>,
+    mut visit: impl FnMut(ConstId),
+) {
+    while let Some(e) = stack.pop() {
+        if !seen.insert(e) {
+            continue;
+        }
+        match arena.expr_kind(e) {
+            ExprKind::Const { id, .. } => visit(id),
+            ExprKind::App { fn_expr, arg } => {
+                stack.push(fn_expr);
+                stack.push(arg);
+            }
+            ExprKind::Lam {
+                binder_type, body, ..
+            }
+            | ExprKind::Pi {
+                binder_type, body, ..
+            } => {
+                stack.push(binder_type);
+                stack.push(body);
+            }
+            ExprKind::Let { ty, val, body, .. } => {
+                stack.push(ty);
+                stack.push(val);
+                stack.push(body);
+            }
+            ExprKind::Proj { struct_expr, .. } => {
+                stack.push(struct_expr);
+            }
+            _ => {}
+        }
     }
 }

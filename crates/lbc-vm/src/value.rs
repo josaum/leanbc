@@ -1,4 +1,4 @@
-use crate::subst::{inst_expr_levels, instantiate_bvars_rev};
+use crate::subst::instantiate_env;
 use alloc::boxed::Box;
 use alloc::vec::Vec;
 use lbc_isa::{Arena, BigNat, CodeOffset, ConstId, ExprId, LevelId, StrId};
@@ -64,30 +64,16 @@ impl VmVal {
             Self::Expr(e) => *e,
             Self::Nat(n) => arena.mk_lit_nat(n.clone()),
             Self::Thunk {
-                expr,
+                expr: origin,
                 env,
                 lvl_args,
-            } => {
-                let mut e = inst_expr_levels(arena, *expr, lvl_args);
-                if !env.is_empty() {
-                    let quoted_env: Vec<ExprId> = env.iter().map(|v| v.quote(arena)).collect();
-                    e = instantiate_bvars_rev(arena, e, &quoted_env);
-                }
-                e
             }
-            Self::Closure {
+            | Self::Closure {
                 origin,
                 env,
                 lvl_args,
                 ..
-            } => {
-                let mut e = inst_expr_levels(arena, *origin, lvl_args);
-                if !env.is_empty() {
-                    let quoted_env: Vec<ExprId> = env.iter().map(|v| v.quote(arena)).collect();
-                    e = instantiate_bvars_rev(arena, e, &quoted_env);
-                }
-                e
-            }
+            } => instantiate_env(arena, *origin, env, lvl_args, |a, v| v.quote(a)),
             Self::Neutral { head, spine } => {
                 let mut cur = match head {
                     NeutralHead::FVar(id) => arena.mk_fvar(*id),
@@ -106,15 +92,7 @@ impl VmVal {
                         origin,
                         env,
                         lvl_args,
-                    } => {
-                        let mut e = inst_expr_levels(arena, *origin, lvl_args);
-                        if !env.is_empty() {
-                            let quoted_env: Vec<ExprId> =
-                                env.iter().map(|v| v.quote(arena)).collect();
-                            e = instantiate_bvars_rev(arena, e, &quoted_env);
-                        }
-                        e
-                    }
+                    } => instantiate_env(arena, *origin, env, lvl_args, |a, v| v.quote(a)),
                 };
                 for arg in spine {
                     let ae = arg.quote(arena);
