@@ -16,12 +16,15 @@ A standalone, clean-room Rust substitute for Lean 4's trusted proof kernel and r
 - **Offline Data-Driven Extension Pack Discovery & LeJEPA+SIGReg (`lbc-profile`, outside TCB):**
   - **Layer A/B/C:** Exact $2^R$ Kernel-Hook vs. WASM TCB Pareto solver, DAG-aware MDL macro mining + generic bottom-up DAG Re-Pair grammar discovery (100% round-trip certified), and SWAR 256-pt Reed-Muller ANF / O(N) constructive Holland Schema bit-assignment.
   - **Certified Extension Pack (`--pack`):** Mined DAG Re-Pair grammar + TCB-certified `is_def_eq` semantic rewrites + zero-string-name structural algebraic lifting (`PeanoU64`, Prop-erased `UnboxedWrapper`, `EnumTagU8`, transitive hardware carrier chains).
-  - **LeJEPA + SIGReg (`--lejepa`):** Zero-dependency Epps-Pulley Sketched Isotropic Gaussian Regularization learning a linear projection $P: \mathbb{R}^d \to \mathbb{R}^d$ between persistent `PermArena` statement bytecodes and pre-apoptosis `.lbc3` proof-body bytecodes.
+  - **LeJEPA + SIGReg (`--lejepa`, `--jepa-export`, `--jepa-load`, `--jepa-dag`):**
+    - Linear bytecode projection (`--lejepa`) + **Structural Post-Order DAG LeJEPA + Stratified 17-pt Epps–Pulley SIGReg** ([jepa_dag.rs](crates/lbc-profile/src/jepa_dag.rs), zero-copy mmap PyTorch consumer in [scripts/train_lejepa.py](scripts/train_lejepa.py)).
+    - Extracts flat Hamilton topological post-order `(type_dag, proof_dag, decl_kind, raw_nodes, vm_steps)` tensors straight out of `on_verified` before apoptosis wipes `ScratchArena` into mmap-ready `.lbcj` streams (**0 bytes added to the `#![no_std]` TCB**).
+    - Asymmetric bottom-up DAG encoder (`W0 != W1`) strictly distinguishes `App(f, x)` from `App(x, f)`, trains across 3 views (`v_type`, `v_proof`, stochastic `v_mask`), and evaluates premise retrieval, zero-supervision anomaly triage, frozen `z_type` proof-complexity linear probes, and cross-declaration structural deduplication.
 - **`#![no_std]` Pre-Apoptosis Corpus Interpretation (`lbc-analyze`, outside TCB):**
   - Strictly outside the TCB (`lbc-isa`, `lbc-vm`, and `lbc-kernel` never depend on `lbc-analyze`).
   - Feature-gated `skeleton` formatter (`default = ["skeleton"]`; disabled in `lbc-olean` and `lbc-ffi` so `core::fmt` formatting tables never bloat WASM builds).
   - Provides `AxiomTaint` (256-bit inline mask + sorted spill `Vec<u32>`), `DeclDigest`, `CorpusIndex` with transitive dependency-cone BFS (`extract_dependency_cone`), `PreApoptosisAnalyzer` (runs while proof bodies are still live in `ScratchArena`), and `export_skeleton` (reads exclusively from `PermArena`, emitting proof-free canonical signatures/definitions).
-- **C ABI & WebAssembly (`lbc-ffi`):** Exports `lbc_verify_bundle`, `lbc_session_new`, `lbc_session_verify_lbc`, `lbc_session_digest_count`, `lbc_session_get_digest` (exact 48-byte `LbcDeclDigestFfi` with explicit `_reserved: u32` aligning `taint_words` to offset 16; return codes `0` ok, `1` out-of-range, `2` `analyze` feature disabled, `-1` null pointer), and `lbc_session_free` ([leanbc.h](crates/lbc-ffi/include/leanbc.h)). Feature `analyze` (default on) is optional: bare TCB (`--no-default-features`) `wasm32-unknown-unknown` builds at **196.3 KB** (`200,978 B`, including flat O(1)-stack continuations + `CertifiedRewriteTable`).
+- **C ABI & WebAssembly (`lbc-ffi`):** Exports `lbc_verify_bundle`, `lbc_session_new`, `lbc_session_verify_lbc`, `lbc_session_digest_count`, `lbc_session_get_digest` (exact 48-byte `LbcDeclDigestFfi` with explicit `_reserved: u32` aligning `taint_words` to offset 16; return codes `0` ok, `1` out-of-range, `2` `analyze` feature disabled, `-1` null pointer), and `lbc_session_free` ([leanbc.h](crates/lbc-ffi/include/leanbc.h)). Feature `analyze` (default on) is optional: bare TCB (`--no-default-features`) `wasm32-unknown-unknown` builds at **196.3 KB** (`201,059 B`, including flat O(1)-stack continuations, dedicated `eta_depth: u16` guard, and `CertifiedRewriteTable`).
 
 ## Quickstart
 
@@ -49,8 +52,10 @@ cargo run --release -p lbc-cli -- bench "$LEAN_LIB/Init/Classical.olean" --runs 
 # Build & benchmark 3-layer Certified Extension Pack + 7-stage .lbc3 tiny-encoder + Rust codegen
 cargo run --release -p lbc-profile -- "$LEAN_LIB/Init/Data/SInt.olean" --pack --free-core --max-macros 10 --emit-pack /tmp/sint.lbcp --emit-lbc3 /tmp/sint.lbc3 --emit-tiny-encoder /tmp/sint_tiny.rs
 
-# Run LeJEPA + SIGReg isotropic Gaussian linear projection ablation between statement & proof bytecodes
+# Run LeJEPA + SIGReg linear projection or export mmap-ready post-order .lbcj + Structural DAG LeJEPA
 cargo run --release -p lbc-profile -- "$LEAN_LIB/Init/Classical.olean" --lejepa --latent-dim 16 --lejepa-epochs 80
+cargo run --release -p lbc-profile -- "$LEAN_LIB/Init/Classical.olean" "$LEAN_LIB/Init/Data/SInt.olean" --jepa-export /tmp/init_classical_sint.lbcj --jepa-dag
+python3 scripts/train_lejepa.py /tmp/init_classical_sint.lbcj --epochs 15 --batch-size 512
 
 # Build WASM (bare TCB or full with analyze) + C staticlib and run C ABI smoke test
 cargo build --profile wasm --target wasm32-unknown-unknown -p lbc-ffi --no-default-features
@@ -103,8 +108,12 @@ Apple Silicon (`aarch64-apple-darwin`), Rust `--release`, Lean 4.36.0 `.olean` +
 - **7-Stage Multi-Chained `.lbc3` Tiny-Encoder (`lbc-pack`, 100% O(N) lossless roundtrip):**
   - `Init/Classical.olean` (`298,289` nodes): `4.77 MB` (16B) / `2.77 MB` (`.lbc v1`) → **`528.8 KB`** (**`1.77 B/node`**, **`9.03x`** vs 16B, `rANS/Shannon = 1.0028x`, **`274.7 MB/s`** decode, `.lbcp` pack = `9.2 KB`).
   - `Init/Data/SInt.olean` (`2,969,995` nodes): `47.52 MB` (16B) / `27.10 MB` (`.lbc v1`) → **`5.45 MB`** (**`1.84 B/node`**, **`8.72x`** vs 16B, `rANS/Shannon = 1.0005x`, **`282.1 MB/s`** decode, **8/8 pure 1-instruction Holland Schemas**, `.lbcp` pack = `9.5 KB`).
-- **LeJEPA + SIGReg (`Init/Classical.olean`, 8,956 decls, 80/20 split, `d=16`):** SIGReg (`λ=0.70`) cuts Epps-Pulley non-Gaussianity **26.2x** (`0.3665 → 0.0140`), lifts effective rank **3.2x** (`3.25 → 10.37/16`), achieves **`51.4%` Recall@10** (25.7x random) across a 500-decl pool, and **`0.958` AUROC** (`40x` clean vs mismatched residual separation).
-- **Workspace Verification:** **78 / 78 tests pass** with 0 warnings.
+- **LeJEPA + SIGReg:**
+  - *Linear projection (`--lejepa`, `Init/Classical.olean`, 8,956 decls, `d=16`):* SIGReg (`λ=0.70`) cuts Epps-Pulley non-Gaussianity **26.2x** (`0.3665 → 0.0140`), lifts effective rank **3.2x** (`3.25 → 10.37/16`), achieves **`51.4%` Recall@10** (25.7x random), and **`0.958` AUROC**.
+  - *Pre-Apoptosis `.lbcj` + Structural Post-Order DAG LeJEPA (`--jepa-export` + `--jepa-dag`, `Init/Classical + Init/Data/SInt`, **47,964 / 47,964 decls** across 281 modules streamed in `18.83 s` → `4.50M` flat post-order nodes, `75.21 MB` mmap-ready `.lbcj`):*
+    - Strict structural order sensitivity: `||f(App(f,x)) - f(App(x,f))||_2 = 2.77–3.45` (vs `0.0000` for bag-of-opcodes).
+    - **Stratified 17-pt SIGReg (`λ=0.05`, 2,400 paired, `H=20, d=16`, `4.5 s` CPU):** **`49.4%` R@1** (vs `34.4%` Global / `29.6%` No-SIGReg), **`87.3%` R@10**, **`0.625` MRR**, **`0.972` Anomaly AUROC** (`0.981` on 4,000 paired), **`R² = 0.310`** frozen `z_type -> log(raw_proof_nodes)` complexity linear probe, and unsupervised `PermArena` structural deduplication (`Alternative.noConfusion <-> Applicative.noConfusion` at `cos = 0.9998`).
+- **Workspace Verification:** **81 / 81 tests pass** with 0 warnings; `Loop.olean` verifies `22,455 / 22,455` in `4.87 s` with the dedicated `eta_depth: u16` counter.
 - Mathlib-scale stress test (`sedenion/formal/CliffordWittSFAP.olean`): cleared all of `Init.*` (`Int64.zero_div`, `Char.ofOrdinal`, `Std.Iter.forIn'_toList`) before hitting fuel exhaustion (`50M` steps) on `Int32.instRxcHasSize_eq` (exact target for Layer-3 unboxed `Int32 -> UInt32 -> BitVec -> Fin -> Nat` hardware carrier lifting).
 
 ## Residual Risks & Interpretation Limits

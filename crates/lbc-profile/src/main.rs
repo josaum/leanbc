@@ -1,6 +1,7 @@
 mod bit_assign;
 mod grammar_miner;
 mod isa;
+mod jepa_dag;
 mod kernel_pareto;
 mod lejepa;
 mod mdl_miner;
@@ -12,6 +13,7 @@ use bit_assign::{
 };
 use grammar_miner::mine_and_certify_dag_repair;
 use isa::{ExprId, ExprTag, OleanBridge, ProfileArena};
+use jepa_dag::{LbcjDataset, run_dag_lejepa_ablation};
 use kernel_pareto::{DeclCoverageRecord, KernelHook, format_hook_set, solve_kernel_pareto};
 use lbc_kernel::{KernelError, VerifyOptions};
 use lbc_olean::{OleanStreamSession, default_lean_search_paths};
@@ -298,6 +300,7 @@ struct RealOleanProfile {
     tag_frequencies: [u64; 12],
     decl_records: Vec<DeclCoverageRecord>,
     bytecode_pairs: Vec<BytecodePair>,
+    lbcj_dataset: Option<LbcjDataset>,
     modules_streamed: usize,
     decls_total: usize,
     decls_ok: usize,
@@ -311,6 +314,9 @@ fn stream_real_olean_corpora(
     extra_search_paths: &[PathBuf],
     verify: bool,
     collect_lejepa: bool,
+    collect_lbcj: bool,
+    jepa_max_nodes: usize,
+    skip_profile_arena: bool,
 ) -> Result<RealOleanProfile, String> {
     let t0 = Instant::now();
     let mut sess = OleanStreamSession::new(VerifyOptions::default());
@@ -355,14 +361,33 @@ fn stream_real_olean_corpora(
     let mut bridge = OleanBridge::new();
     let mut decl_records: Vec<DeclCoverageRecord> = Vec::with_capacity(16_384);
     let mut bytecode_pairs: Vec<BytecodePair> = Vec::new();
+    let mut lbcj_dataset: Option<LbcjDataset> = if collect_lbcj {
+        Some(LbcjDataset::new(jepa_max_nodes))
+    } else {
+        None
+    };
     let mut halted_decls: Vec<(String, String, u64)> = Vec::new();
     let mut decls_ok = 0usize;
 
     for inp in inputs {
         sess.stream_module_graph_profile(inp, &search_paths, true, |src_arena, _wk, ev| {
-            let feats = bridge.ingest_decl(&mut profile_arena, src_arena, ev.decl, &mut roots);
-            if collect_lejepa && let Some(pair) = extract_decl_bytecode_pair(src_arena, ev.decl, ev.vm_steps, ev.whnf_calls) {
+            let feats = if !skip_profile_arena {
+                bridge.ingest_decl(&mut profile_arena, src_arena, ev.decl, &mut roots)
+            } else {
+                isa::DeclIngestFeatures {
+                    has_lit_str: false,
+                    has_proj: false,
+                    touches_bitvec_or_sint64: false,
+                }
+            };
+            if collect_lejepa
+                && let Some(pair) =
+                    extract_decl_bytecode_pair(src_arena, ev.decl, ev.vm_steps, ev.whnf_calls)
+            {
                 bytecode_pairs.push(pair);
+            }
+            if let Some(ds) = lbcj_dataset.as_mut() {
+                ds.record_decl(src_arena, ev.decl, ev.vm_steps, ev.whnf_calls);
             }
             let decl_name = src_arena.format_name(ev.decl.header().name);
             let is_thm = matches!(ev.decl, lbc_isa::ConstantInfo::Thm(_));
@@ -612,6 +637,7 @@ fn stream_real_olean_corpora(
         decls_ok,
         decl_records,
         bytecode_pairs,
+        lbcj_dataset,
         modules_streamed: sess.summary.modules_streamed,
         halted_decls,
         total_vm_steps: sess.summary.vm_stats.bytecode_steps
@@ -1303,6 +1329,12 @@ fn run_cli() -> Result<(), String> {
     let mut compare_v2 = false;
     let mut pack_mode = false;
     let mut lejepa_mode = false;
+    let mut jepa_dag_mode = false;
+    let mut jepa_export_out: Option<PathBuf> = None;
+    let mut jepa_load_in: Option<PathBuf> = None;
+    let mut jepa_max_nodes: usize = 128;
+    let mut jepa_hidden: usize = 24;
+    let mut jepa_samples: usize = 2_500;
     let mut latent_dim: usize = 16;
     let mut lejepa_epochs: usize = 80;
     let mut pack_out: Option<PathBuf> = None;
@@ -1321,6 +1353,44 @@ fn run_cli() -> Result<(), String> {
             "--compare-v2" => compare_v2 = true,
             "--pack" => pack_mode = true,
             "--lejepa" => lejepa_mode = true,
+            "--jepa-dag" => jepa_dag_mode = true,
+            "--jepa-export" => {
+                i += 1;
+                jepa_export_out = Some(PathBuf::from(
+                    args.get(i).ok_or("missing <out.lbcj> after --jepa-export")?,
+                ));
+            }
+            "--jepa-load" => {
+                i += 1;
+                jepa_load_in = Some(PathBuf::from(
+                    args.get(i).ok_or("missing <in.lbcj> after --jepa-load")?,
+                ));
+                jepa_dag_mode = true;
+            }
+            "--jepa-max-nodes" => {
+                i += 1;
+                jepa_max_nodes = args
+                    .get(i)
+                    .ok_or("missing <N> after --jepa-max-nodes")?
+                    .parse()
+                    .map_err(|e| format!("invalid --jepa-max-nodes: {e}"))?;
+            }
+            "--jepa-hidden" => {
+                i += 1;
+                jepa_hidden = args
+                    .get(i)
+                    .ok_or("missing <H> after --jepa-hidden")?
+                    .parse()
+                    .map_err(|e| format!("invalid --jepa-hidden: {e}"))?;
+            }
+            "--jepa-samples" => {
+                i += 1;
+                jepa_samples = args
+                    .get(i)
+                    .ok_or("missing <S> after --jepa-samples")?
+                    .parse()
+                    .map_err(|e| format!("invalid --jepa-samples: {e}"))?;
+            }
             "--latent-dim" => {
                 i += 1;
                 latent_dim = args
@@ -1405,12 +1475,66 @@ fn run_cli() -> Result<(), String> {
     measure_wasm_footprint_note();
     println!();
 
+    if let Some(in_path) = jepa_load_in.as_ref() {
+        let raw = std::fs::read(in_path).map_err(|e| format!("read {}: {e}", in_path.display()))?;
+        let mut ds = LbcjDataset::read_lbcj_bytes(&raw)?;
+        let names_path = in_path.with_extension("lbcj.names");
+        if let Ok(txt) = std::fs::read_to_string(&names_path) {
+            ds.decl_names = txt.lines().map(String::from).collect();
+        }
+        let dag_epochs = lejepa_epochs.clamp(6, 24);
+        let abl = run_dag_lejepa_ablation(&ds, jepa_hidden, latent_dim, dag_epochs, jepa_samples)?;
+        println!(
+            "[LBCJ LOADED] {} ({:.2} MB, {} decls, {} nodes)",
+            in_path.display(),
+            raw.len() as f64 / (1024.0 * 1024.0),
+            ds.decls.len(),
+            ds.nodes.len(),
+        );
+        println!(
+            "\n=== STRUCTURAL POST-ORDER DAG LeJEPA + STRATIFIED SIGReg (paired={} [tr={}, te={}], H={}, d={}, epochs={}) ===",
+            abl.total_paired_decls,
+            abl.train_decls,
+            abl.test_decls,
+            abl.hidden_dim,
+            abl.latent_dim,
+            dag_epochs,
+        );
+        println!(
+            "[STRUCTURAL ORDER CHECK] ||f(App(f,x)) - f(App(x,f))||_2 = {:.4} (bag-of-opcodes = 0.0000)",
+            abl.non_commutativity_delta
+        );
+        println!(
+            "{:<28} | {:>7} | {:>7} | {:>7} | {:>6} | {:>6} | {:>5} | {:>6} | {:>5} | {:>6} | {:>6} | {:>6}",
+            "Regime", "TestMSE", "GlobEP", "StrtEP", "EffRk", "KindSp", "R@1%", "R@10%", "MRR", "AnomAU", "PrbR2", "TimeMs"
+        );
+        for r in &abl.runs {
+            println!(
+                "{:<28} | {:>7.4} | {:>7.4} | {:>7.4} | {:>6.2} | {:>6.3} | {:>5.1} | {:>6.1} | {:>5.3} | {:>6.3} | {:>6.3} | {:>6.0}",
+                r.label, r.test_pred_mse, r.sigreg_global, r.sigreg_stratified, r.effective_rank,
+                r.inter_stratum_sep, r.recall_at_1, r.recall_at_10, r.mrr, r.anomaly_auroc,
+                r.complexity_probe_r2, r.train_ms,
+            );
+        }
+        return Ok(());
+    }
+
     if force_demo || oleans.is_empty() {
         run_demo_mode(max_macros, sa_iters, free_core, compare_v2);
         return Ok(());
     }
 
-    let prof = stream_real_olean_corpora(&oleans, &extra_paths, verify, lejepa_mode)?;
+    let collect_lbcj = jepa_dag_mode || jepa_export_out.is_some();
+    let skip_profile_arena = collect_lbcj && !pack_mode && !compare_v2;
+    let prof = stream_real_olean_corpora(
+        &oleans,
+        &extra_paths,
+        verify,
+        lejepa_mode,
+        collect_lbcj,
+        jepa_max_nodes,
+        skip_profile_arena,
+    )?;
     println!(
         "[REAL .olean STREAM] {:.2} ms | modules={} | decls_ok={}/{} | pre_apoptosis_dag_nodes={} | roots={} | vm_steps={}",
         prof.elapsed_ms,
@@ -1431,6 +1555,104 @@ fn run_cli() -> Result<(), String> {
         }
     }
     println!();
+
+    if let Some(ds) = prof.lbcj_dataset.as_ref() {
+        let with_proof = ds.decls.iter().filter(|d| d.proof_node_len > 0).count();
+        let unused_hyp = ds
+            .decls
+            .iter()
+            .filter(|d| (d.decl_flags & jepa_dag::DECL_FLAG_UNUSED_HYP) != 0)
+            .count();
+        println!(
+            "[LBCJ PRE-APOPTOSIS STREAM] decls={} (with_proof={}, unused_hyp={}) | flat_postorder_nodes={} | deps={}",
+            ds.decls.len(),
+            with_proof,
+            unused_hyp,
+            ds.nodes.len(),
+            ds.deps.len(),
+        );
+        if let Some(out_path) = jepa_export_out.as_ref() {
+            let bytes = ds.write_lbcj(out_path)?;
+            println!(
+                "[LBCJ EXPORTED] {} ({:.2} MB, 0 B added to TCB; mmap-ready for PyTorch/Rust)",
+                out_path.display(),
+                bytes as f64 / (1024.0 * 1024.0),
+            );
+        }
+        if jepa_dag_mode {
+            let dag_epochs = lejepa_epochs.min(24).max(6);
+            let abl = run_dag_lejepa_ablation(
+                ds,
+                jepa_hidden,
+                latent_dim,
+                dag_epochs,
+                jepa_samples,
+            )?;
+            println!(
+                "\n=== STRUCTURAL POST-ORDER DAG LeJEPA + STRATIFIED SIGReg (paired={} [tr={}, te={}], H={}, d={}, epochs={}) ===",
+                abl.total_paired_decls,
+                abl.train_decls,
+                abl.test_decls,
+                abl.hidden_dim,
+                abl.latent_dim,
+                dag_epochs,
+            );
+            println!(
+                "[STRUCTURAL ORDER CHECK] ||f(App(f,x)) - f(App(x,f))||_2 = {:.4} (bag-of-opcodes = 0.0000)",
+                abl.non_commutativity_delta
+            );
+            println!(
+                "{:<28} | {:>7} | {:>7} | {:>7} | {:>6} | {:>6} | {:>5} | {:>6} | {:>5} | {:>6} | {:>6} | {:>6}",
+                "Regime",
+                "TestMSE",
+                "GlobEP",
+                "StrtEP",
+                "EffRk",
+                "KindSp",
+                "R@1%",
+                "R@10%",
+                "MRR",
+                "AnomAU",
+                "PrbR2",
+                "TimeMs"
+            );
+            for r in &abl.runs {
+                println!(
+                    "{:<28} | {:>7.4} | {:>7.4} | {:>7.4} | {:>6.2} | {:>6.3} | {:>5.1} | {:>6.1} | {:>5.3} | {:>6.3} | {:>6.3} | {:>6.0}",
+                    r.label,
+                    r.test_pred_mse,
+                    r.sigreg_global,
+                    r.sigreg_stratified,
+                    r.effective_rank,
+                    r.inter_stratum_sep,
+                    r.recall_at_1,
+                    r.recall_at_10,
+                    r.mrr,
+                    r.anomaly_auroc,
+                    r.complexity_probe_r2,
+                    r.train_ms,
+                );
+            }
+            if let Some(best) = abl.runs.last() {
+                println!(
+                    "\n[Stratified SIGReg Downstream] Complexity Probe (frozen z_type -> log(raw_proof_nodes)): R2={:.3}, MAE={:.3} | Unused-Hyp AUROC={:.3}",
+                    best.complexity_probe_r2,
+                    best.complexity_probe_mae,
+                    best.unused_hyp_auroc,
+                );
+                if !best.dedup_examples.is_empty() {
+                    println!("[Cross-Decl PermArena Structural Nearest Neighbors (cos sim)]:");
+                    for (a, b, sim) in &best.dedup_examples {
+                        println!("  cos={sim:.4}  {a}  <->  {b}");
+                    }
+                }
+            }
+            println!();
+        }
+        if !lejepa_mode && !pack_mode {
+            return Ok(());
+        }
+    }
 
     if lejepa_mode {
         let rep = run_lejepa_ablation(&prof.bytecode_pairs, latent_dim, lejepa_epochs)?;

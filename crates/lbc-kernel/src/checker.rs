@@ -120,7 +120,12 @@ pub struct TypeChecker<'a, 's> {
     current_name_id: NameId,
     fuel: u64,
     depth: u32,
+    eta_depth: u16,
 }
+
+/// Dedicated re-entrancy cap for K-reduction and structure-eta callbacks, decoupled from the
+/// enclosing binder/typechecking telescope depth so deep Mathlib telescopes never suppress eta.
+const MAX_ETA_DEPTH: u16 = 16;
 
 /// Zero-clone, zero-allocation adapter hooking `TypeChecker` directly into `lbc-vm`'s K-rule
 /// and structure-eta callbacks using `GenMap::placeholder()` swaps.
@@ -141,6 +146,7 @@ struct KernelKHook<'b, 'a> {
     allow_self_rec: Option<ConstId>,
     fuel: u64,
     depth: u32,
+    eta_depth: u16,
 }
 
 impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
@@ -161,7 +167,7 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
         rec_levels: &[LevelId],
         args: &[ExprId],
     ) -> Result<bool, VmError> {
-        if self.depth > 512 {
+        if self.eta_depth >= MAX_ETA_DEPTH {
             return Ok(false);
         }
         let major_idx = rec.major_idx();
@@ -208,6 +214,7 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
                 current_name_id: NameId(0),
                 fuel: self.fuel / 4 + 1,
                 depth: self.depth + 1,
+                eta_depth: self.eta_depth + 1,
             };
             sub.check_k_inner(cval, rec, rec_levels, args, major)
         };
@@ -229,7 +236,7 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
         rec: &RecursorVal,
         major: ExprId,
     ) -> Result<Option<(ConstId, Vec<ExprId>)>, VmError> {
-        if self.depth > 512 || rec.rules.len() != 1 || rec.num_indices != 0 {
+        if self.eta_depth >= MAX_ETA_DEPTH || rec.rules.len() != 1 || rec.num_indices != 0 {
             return Ok(None);
         }
         let ctor_id = rec.rules[0].ctor;
@@ -271,6 +278,7 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
                 current_name_id: NameId(0),
                 fuel: self.fuel / 4 + 1,
                 depth: self.depth + 1,
+                eta_depth: self.eta_depth + 1,
             };
             sub.struct_eta_inner(ctor_id, cval, major)
         };
@@ -315,6 +323,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
             current_name_id: NameId(0),
             fuel: opts.fuel_per_decl,
             depth: 0,
+            eta_depth: 0,
         }
     }
 
@@ -539,6 +548,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 allow_self_rec: self.allow_self_rec,
                 fuel: vm.fuel,
                 depth: self.depth + 1,
+                eta_depth: self.eta_depth,
             };
             let next = if unfold_defs {
                 vm.whnf_with_k(self.arena, cur, &mut khook)
@@ -1198,6 +1208,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     allow_self_rec: self.allow_self_rec,
                     fuel: vm.fuel,
                     depth: self.depth + 1,
+                    eta_depth: self.eta_depth,
                 };
                 let unfolded = vm.unfold_def_step(self.arena, id, &lvls, &args, &mut khook)?;
                 self.fuel = vm.fuel;
@@ -1891,6 +1902,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
         self.allow_self_rec = None;
         self.fuel = opts.fuel_per_decl;
         self.depth = 0;
+        self.eta_depth = 0;
 
         // Input well-formedness: reject top-level FVars, loose BVars, and unbound Level::Param(i).
         self.check_input_expr_wf(h.id, h.ty, lps.len())?;
