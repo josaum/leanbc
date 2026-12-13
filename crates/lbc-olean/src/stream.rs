@@ -69,6 +69,18 @@ pub struct StreamSummary {
     pub adaptive: AdaptiveMetrics,
 }
 
+/// Pre-apoptosis per-declaration observation event emitted while `ScratchArena`
+/// theorem/opaque bodies are still live in `Arena`.
+pub struct DeclProfileEvent<'a> {
+    pub const_id: ConstId,
+    pub decl: &'a ConstantInfo,
+    pub vm_steps: u64,
+    pub whnf_calls: u64,
+    pub result: Result<(), &'a KernelError>,
+}
+
+type ProfileObserver<'cb> = (&'cb mut dyn FnMut(&Arena, &WellKnown, DeclProfileEvent<'_>), bool);
+
 #[derive(Copy, Clone, Debug)]
 struct Region<'a> {
     base_addr: u64,
@@ -529,6 +541,16 @@ impl OleanStreamSession {
         server: Option<&[u8]>,
         private: Option<&[u8]>,
     ) -> Result<usize, StreamError> {
+        self.ingest_olean_bytes_inner(public, server, private, None)
+    }
+
+    fn ingest_olean_bytes_inner(
+        &mut self,
+        public: &[u8],
+        server: Option<&[u8]>,
+        private: Option<&[u8]>,
+        mut observer: Option<ProfileObserver<'_>>,
+    ) -> Result<usize, StreamError> {
         let (view, pub_hdr, priv_hdr) = DirectView::new(public, server, private)?;
         self.summary.modules_streamed += 1;
         self.summary.olean_bytes_processed +=
@@ -741,7 +763,7 @@ impl OleanStreamSession {
         }
 
         if !self.verify_enabled {
-            if self.analyze_enabled || self.digest_enabled {
+            if self.analyze_enabled || self.digest_enabled || observer.is_some() {
                 for entry in &batch {
                     let idx = entry.const_id.0 as usize;
                     if let Some(val_ptr) = batch_deferred.get(entry.const_id) {
@@ -773,6 +795,19 @@ impl OleanStreamSession {
                                 &self.decls[idx],
                             );
                         }
+                        if let Some((cb, _)) = observer.as_mut() {
+                            cb(
+                                &self.arena,
+                                &self.wk,
+                                DeclProfileEvent {
+                                    const_id: entry.const_id,
+                                    decl: &self.decls[idx],
+                                    vm_steps: 0,
+                                    whnf_calls: 0,
+                                    result: Ok(()),
+                                },
+                            );
+                        }
                         match &mut self.decls[idx] {
                             ConstantInfo::Thm(v) => v.value = dummy_sort,
                             ConstantInfo::Opaque(v) => v.value = dummy_sort,
@@ -795,6 +830,19 @@ impl OleanStreamSession {
                                 &self.wk,
                                 &mut self.corpus,
                                 &self.decls[idx],
+                            );
+                        }
+                        if let Some((cb, _)) = observer.as_mut() {
+                            cb(
+                                &self.arena,
+                                &self.wk,
+                                DeclProfileEvent {
+                                    const_id: entry.const_id,
+                                    decl: &self.decls[idx],
+                                    vm_steps: 0,
+                                    whnf_calls: 0,
+                                    result: Ok(()),
+                                },
                             );
                         }
                     }
@@ -863,6 +911,12 @@ impl OleanStreamSession {
                         false
                     };
 
+                    let steps_before = self.scratch.vm_stats.bytecode_steps
+                        + self.scratch.vm_stats.rec_reductions
+                        + self.scratch.vm_stats.proj_reductions
+                        + self.scratch.vm_stats.quot_reductions
+                        + self.scratch.vm_stats.nat_fast_ops;
+                    let calls_before = self.scratch.vm_stats.bytecode_calls;
                     let vres = verify_decl_in_scratch(
                         &mut self.arena,
                         &self.decls,
@@ -874,6 +928,17 @@ impl OleanStreamSession {
                         idx,
                         self.opts,
                     );
+                    let cur_steps = self.scratch.vm_stats.bytecode_steps
+                        + self.scratch.vm_stats.rec_reductions
+                        + self.scratch.vm_stats.proj_reductions
+                        + self.scratch.vm_stats.quot_reductions
+                        + self.scratch.vm_stats.nat_fast_ops;
+                    let vm_steps = cur_steps.saturating_sub(steps_before);
+                    let whnf_calls = self
+                        .scratch
+                        .vm_stats
+                        .bytecode_calls
+                        .saturating_sub(calls_before);
 
                     match vres {
                         Ok(()) => {
@@ -895,6 +960,19 @@ impl OleanStreamSession {
                                     &self.decls[idx],
                                 );
                             }
+                            if let Some((cb, _)) = observer.as_mut() {
+                                cb(
+                                    &self.arena,
+                                    &self.wk,
+                                    DeclProfileEvent {
+                                        const_id: cid,
+                                        decl: &self.decls[idx],
+                                        vm_steps,
+                                        whnf_calls,
+                                        result: Ok(()),
+                                    },
+                                );
+                            }
                             if has_deferred {
                                 match &mut self.decls[idx] {
                                     ConstantInfo::Thm(v) => v.value = dummy_sort,
@@ -909,6 +987,30 @@ impl OleanStreamSession {
                             stack.pop();
                         }
                         Err(e) => {
+                            let is_retryable_forward = match &e {
+                                KernelError::ForwardOrSelfRef { target, .. } => {
+                                    let tidx = target.0 as usize;
+                                    tidx < self.decls.len() && self.verify_state[tidx] == 0
+                                }
+                                _ => false,
+                            };
+                            let mut swallow_err = false;
+                            if !is_retryable_forward {
+                                if let Some((cb, cont)) = observer.as_mut() {
+                                    cb(
+                                        &self.arena,
+                                        &self.wk,
+                                        DeclProfileEvent {
+                                            const_id: cid,
+                                            decl: &self.decls[idx],
+                                            vm_steps,
+                                            whnf_calls,
+                                            result: Err(&e),
+                                        },
+                                    );
+                                    swallow_err = *cont;
+                                }
+                            }
                             if has_deferred {
                                 match &mut self.decls[idx] {
                                     ConstantInfo::Thm(v) => v.value = dummy_sort,
@@ -920,18 +1022,24 @@ impl OleanStreamSession {
                                 }
                             }
                             finish_decl(&mut self.arena, &mut self.scratch);
-                            match e {
-                                KernelError::ForwardOrSelfRef { target, .. } => {
-                                    let tidx = target.0 as usize;
-                                    if tidx < self.decls.len() && self.verify_state[tidx] == 0 {
-                                        stack.push(tidx);
-                                    } else {
-                                        return Err(StreamError::Kernel(
-                                            KernelError::ForwardOrSelfRef { decl: cid, target },
-                                        ));
+                            if swallow_err {
+                                self.verify_state[idx] = 2;
+                                self.verified_bits[idx >> 6] |= 1u64 << (idx & 63);
+                                stack.pop();
+                            } else {
+                                match e {
+                                    KernelError::ForwardOrSelfRef { target, .. } => {
+                                        let tidx = target.0 as usize;
+                                        if tidx < self.decls.len() && self.verify_state[tidx] == 0 {
+                                            stack.push(tidx);
+                                        } else {
+                                            return Err(StreamError::Kernel(
+                                                KernelError::ForwardOrSelfRef { decl: cid, target },
+                                            ));
+                                        }
                                     }
+                                    other => return Err(other.into()),
                                 }
-                                other => return Err(other.into()),
                             }
                         }
                     }
@@ -965,7 +1073,32 @@ impl OleanStreamSession {
     ) -> Result<StreamSummary, StreamError> {
         let mut visited: HashSet<PathBuf> = HashSet::new();
         let mut visiting: HashSet<PathBuf> = HashSet::new();
-        self.stream_dfs(entry_olean, search_paths, &mut visited, &mut visiting)?;
+        self.stream_dfs(entry_olean, search_paths, &mut visited, &mut visiting, None)?;
+        Ok(self.summary)
+    }
+
+    /// Streams an `.olean` module graph invoking `on_decl` right before per-declaration
+    /// apoptosis wipes `ScratchArena`. When `continue_on_error` is true, kernel verification
+    /// errors on individual declarations are delivered to `on_decl` without aborting the stream.
+    pub fn stream_module_graph_profile<F>(
+        &mut self,
+        entry_olean: &Path,
+        search_paths: &[PathBuf],
+        continue_on_error: bool,
+        mut on_decl: F,
+    ) -> Result<StreamSummary, StreamError>
+    where
+        F: FnMut(&Arena, &WellKnown, DeclProfileEvent<'_>),
+    {
+        let mut visited: HashSet<PathBuf> = HashSet::new();
+        let mut visiting: HashSet<PathBuf> = HashSet::new();
+        self.stream_dfs(
+            entry_olean,
+            search_paths,
+            &mut visited,
+            &mut visiting,
+            Some((&mut on_decl, continue_on_error)),
+        )?;
         Ok(self.summary)
     }
 
@@ -975,6 +1108,7 @@ impl OleanStreamSession {
         search_paths: &[PathBuf],
         visited: &mut HashSet<PathBuf>,
         visiting: &mut HashSet<PathBuf>,
+        mut observer: Option<ProfileObserver<'_>>,
     ) -> Result<(), StreamError> {
         let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
         if visited.contains(&canon) || visiting.contains(&canon) {
@@ -1034,12 +1168,20 @@ impl OleanStreamSession {
 
         // Recurse on dependencies first so every dependency is already compiled & verified!
         for dep in import_paths {
-            self.stream_dfs(&dep, search_paths, visited, visiting)?;
+            let sub_obs = observer
+                .as_mut()
+                .map(|(cb, cont)| (&mut **cb as &mut dyn FnMut(&Arena, &WellKnown, DeclProfileEvent<'_>), *cont));
+            self.stream_dfs(&dep, search_paths, visited, visiting, sub_obs)?;
         }
 
         // Now ingest this module directly from RAM -> Arena -> bytecode -> analyze -> proofcheck,
         // then drop `pub_bytes`/`srv_bytes`/`priv_bytes` immediately on return!
-        self.ingest_olean_bytes(&pub_bytes, srv_bytes.as_deref(), priv_bytes.as_deref())?;
+        self.ingest_olean_bytes_inner(
+            &pub_bytes,
+            srv_bytes.as_deref(),
+            priv_bytes.as_deref(),
+            observer,
+        )?;
         visiting.remove(&canon);
         visited.insert(canon);
         Ok(())

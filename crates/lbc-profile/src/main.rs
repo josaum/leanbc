@@ -1,0 +1,731 @@
+mod bit_assign;
+mod isa;
+mod kernel_pareto;
+mod mdl_miner;
+
+use bit_assign::{
+    OpcodeSpec, emit_lbc_isa_rust, optimize_and_ablate_bit_assignment, run_algebraic_self_checks,
+};
+use isa::{ExprId, ExprTag, OleanBridge, ProfileArena};
+use kernel_pareto::{DeclCoverageRecord, KernelHook, format_hook_set, solve_kernel_pareto};
+use lbc_kernel::{KernelError, VerifyOptions};
+use lbc_olean::{OleanStreamSession, default_lean_search_paths};
+use lbc_vm::VmError;
+use mdl_miner::{mine_and_certify_mdl_macros, op_props};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+/// Builds a synthetic Lean-like hash-consed DAG mirroring `Init`/`BenchSuite`/`CliffordWittSFAP`
+/// patterns so `lbc-profile` self-tests out of the box before wiring `lbc-olean`.
+fn build_demo_lean_corpus() -> (ProfileArena, Vec<ExprId>) {
+    let mut a = ProfileArena::new();
+    let nat = a.add_const_name("Nat");
+    let nat_add = a.add_const_name("Nat.add");
+    let eq = a.add_const_name("Eq");
+    let char_ty = a.add_const_name("Char");
+    let char_of_nat = a.add_const_name("Char.ofNat");
+    let list_cons = a.add_const_name("List.cons");
+    let list_nil = a.add_const_name("List.nil");
+    let str_of_list = a.add_const_name("String.ofList");
+    let and_c = a.add_const_name("And");
+    let prod_c = a.add_const_name("Prod");
+
+    let e_nat = a.mk_const(nat, 0, 0);
+    let e_char = a.mk_const(char_ty, 0, 0);
+    let e_nil_char = {
+        let nil = a.mk_const(list_nil, 0, 1);
+        a.mk_app(nil, e_char)
+    };
+
+    let mut roots = Vec::new();
+    for i in 0u32..400 {
+        let x = a.mk_bvar(0);
+        let y = a.mk_bvar(1);
+        let lit = a.mk_lit_nat((i % 97) as u64);
+
+        // `Eq.{1} Nat (Nat.add #0 #1) (Nat.add #1 #0)`
+        let c_add = a.mk_const(nat_add, 0, 0);
+        let lhs = {
+            let t = a.mk_app(c_add, x);
+            a.mk_app(t, y)
+        };
+        let rhs = {
+            let t = a.mk_app(c_add, y);
+            a.mk_app(t, lit)
+        };
+        let c_eq = a.mk_const(eq, 1, 1);
+        let eq1 = a.mk_app(c_eq, e_nat);
+        let eq2 = a.mk_app(eq1, lhs);
+        let eq3 = a.mk_app(eq2, rhs);
+
+        // Curried `∀ (x : Nat) (y : Nat), Eq ...`
+        let pi_in = a.mk_binder(ExprTag::Pi, e_nat, eq3, 0);
+        let pi_out = a.mk_binder(ExprTag::Pi, e_nat, pi_in, 0);
+        roots.push(pi_out);
+
+        // `String.ofList (List.cons Char (Char.ofNat n) ...)`
+        if i % 4 == 0 {
+            let mut list = e_nil_char;
+            for ch in [104u64, 105, 33, (65 + (i % 26)) as u64] {
+                let c_ofnat = a.mk_const(char_of_nat, 0, 0);
+                let l = a.mk_lit_nat(ch);
+                let chr = a.mk_app(c_ofnat, l);
+                let cons = a.mk_const(list_cons, 0, 1);
+                let t1 = a.mk_app(cons, e_char);
+                let t2 = a.mk_app(t1, chr);
+                list = a.mk_app(t2, list);
+            }
+            let sol = a.mk_const(str_of_list, 0, 0);
+            roots.push(a.mk_app(sol, list));
+        }
+
+        // `And (Prod.0 #0) (Prod.1 #1)`
+        if i % 3 == 0 {
+            let p0 = a.mk_proj(prod_c, 0, x);
+            let p1 = a.mk_proj(prod_c, 1, y);
+            let c_and = a.mk_const(and_c, 0, 0);
+            let a1 = a.mk_app(c_and, p0);
+            let a2 = a.mk_app(a1, p1);
+            let lam_in = a.mk_binder(ExprTag::Lam, e_nat, a2, 0);
+            let lam_out = a.mk_binder(ExprTag::Lam, e_nat, lam_in, 0);
+            roots.push(lam_out);
+        }
+    }
+    (a, roots)
+}
+
+fn core_opcode_specs_with_weights(weights: Option<&[u64; 12]>, free_core: bool) -> Vec<OpcodeSpec> {
+    let w = |tag: usize, fallback: u64| -> u64 {
+        weights.map_or(fallback, |arr| arr[tag].max(1))
+    };
+    let pin = |code: u8| -> Option<u8> { if free_core { None } else { Some(code) } };
+    let mut out = vec![
+        OpcodeSpec {
+            name: "BVar".into(),
+            props: op_props::HAS_LITERAL_OR_IDX,
+            weight: w(ExprTag::BVar as usize, 5000),
+            fixed_code: pin(0),
+        },
+        OpcodeSpec {
+            name: "FVar".into(),
+            props: op_props::HAS_LITERAL_OR_IDX,
+            weight: w(ExprTag::FVar as usize, 2000),
+            fixed_code: pin(1),
+        },
+        OpcodeSpec {
+            name: "Sort".into(),
+            props: op_props::HAS_LITERAL_OR_IDX,
+            weight: w(ExprTag::Sort as usize, 1500),
+            fixed_code: pin(2),
+        },
+        OpcodeSpec {
+            name: "Const".into(),
+            props: op_props::HAS_CONST_REF,
+            weight: w(ExprTag::Const as usize, 9000),
+            fixed_code: pin(3),
+        },
+        OpcodeSpec {
+            name: "App".into(),
+            props: op_props::IS_APP_FAMILY | op_props::ARITY_BIT1,
+            weight: w(ExprTag::App as usize, 18000),
+            fixed_code: pin(4),
+        },
+        OpcodeSpec {
+            name: "Lam".into(),
+            props: op_props::HAS_BINDER | op_props::ARITY_BIT1,
+            weight: w(ExprTag::Lam as usize, 4500),
+            fixed_code: pin(5),
+        },
+        OpcodeSpec {
+            name: "Pi".into(),
+            props: op_props::HAS_BINDER | op_props::ARITY_BIT1,
+            weight: w(ExprTag::Pi as usize, 6000),
+            fixed_code: pin(6),
+        },
+        OpcodeSpec {
+            name: "Let".into(),
+            props: op_props::HAS_BINDER | op_props::ARITY_BIT0 | op_props::ARITY_BIT1,
+            weight: w(ExprTag::Let as usize, 1200),
+            fixed_code: pin(7),
+        },
+        OpcodeSpec {
+            name: "Proj".into(),
+            props: op_props::HAS_CONST_REF | op_props::IS_STRUCTURAL_PROJ | op_props::ARITY_BIT0,
+            weight: w(ExprTag::Proj as usize, 1800),
+            fixed_code: pin(8),
+        },
+        OpcodeSpec {
+            name: "LitNat".into(),
+            props: op_props::HAS_LITERAL_OR_IDX,
+            weight: w(ExprTag::LitNat as usize, 1000),
+            fixed_code: pin(9),
+        },
+    ];
+    if let Some(arr) = weights {
+        if arr[ExprTag::LitStr as usize] > 0 {
+            out.push(OpcodeSpec {
+                name: "LitStr".into(),
+                props: op_props::HAS_LITERAL_OR_IDX,
+                weight: arr[ExprTag::LitStr as usize],
+                fixed_code: pin(10),
+            });
+        }
+        if arr[ExprTag::LitNatBig as usize] > 0 {
+            out.push(OpcodeSpec {
+                name: "LitNatBig".into(),
+                props: op_props::HAS_LITERAL_OR_IDX,
+                weight: arr[ExprTag::LitNatBig as usize],
+                fixed_code: pin(11),
+            });
+        }
+    }
+    out
+}
+
+fn default_hooks() -> Vec<KernelHook> {
+    vec![
+        KernelHook {
+            id: 0,
+            name: "TailCallFlatten",
+            wasm_bytes: 1_850,
+            tcb_loc: 65,
+        },
+        KernelHook {
+            id: 1,
+            name: "StringOfList",
+            wasm_bytes: 2_400,
+            tcb_loc: 90,
+        },
+        KernelHook {
+            id: 2,
+            name: "StructEta",
+            wasm_bytes: 2_900,
+            tcb_loc: 110,
+        },
+        KernelHook {
+            id: 3,
+            name: "BitVecInt64Fast",
+            wasm_bytes: 4_600,
+            tcb_loc: 175,
+        },
+        KernelHook {
+            id: 4,
+            name: "PropProofIrrel",
+            wasm_bytes: 1_900,
+            tcb_loc: 70,
+        },
+    ]
+}
+
+fn run_demo_mode(max_macros: usize, sa_iters: usize, free_core: bool, compare_v2: bool) {
+    let hooks = default_hooks();
+    let mut decl_records = Vec::new();
+    for _ in 0..9925 {
+        decl_records.push(DeclCoverageRecord {
+            req_hooks_mask: 0,
+            weight: 1,
+            speedup_mask: 0,
+            steps_saved: 0,
+        });
+    }
+    // Simulated `CliffordWittSFAP` / Mathlib boundary declarations
+    for _ in 0..140 {
+        decl_records.push(DeclCoverageRecord {
+            req_hooks_mask: 1 << 0,
+            weight: 12,
+            speedup_mask: 1 << 0,
+            steps_saved: 85_000,
+        }); // Int64.zero_div class
+    }
+    for _ in 0..95 {
+        decl_records.push(DeclCoverageRecord {
+            req_hooks_mask: 1 << 1,
+            weight: 5,
+            speedup_mask: 1 << 1,
+            steps_saved: 24_000,
+        }); // String.rawEndPos_empty class
+    }
+    for _ in 0..60 {
+        decl_records.push(DeclCoverageRecord {
+            req_hooks_mask: (1 << 0) | (1 << 3),
+            weight: 8,
+            speedup_mask: 1 << 3,
+            steps_saved: 120_000,
+        });
+    }
+    for _ in 0..45 {
+        decl_records.push(DeclCoverageRecord {
+            req_hooks_mask: (1 << 2) | (1 << 4),
+            weight: 15,
+            speedup_mask: 0,
+            steps_saved: 0,
+        });
+    }
+
+    let (arena, roots) = build_demo_lean_corpus();
+    run_three_layer_report(
+        &hooks,
+        &decl_records,
+        arena,
+        &roots,
+        None,
+        max_macros,
+        sa_iters,
+        free_core,
+        compare_v2,
+    );
+}
+
+struct RealOleanProfile {
+    arena: ProfileArena,
+    roots: Vec<ExprId>,
+    tag_frequencies: [u64; 12],
+    decl_records: Vec<DeclCoverageRecord>,
+    modules_streamed: usize,
+    decls_total: usize,
+    decls_ok: usize,
+    halted_decls: Vec<(String, String, u64)>,
+    total_vm_steps: u64,
+    elapsed_ms: f64,
+}
+
+fn stream_real_olean_corpora(
+    inputs: &[PathBuf],
+    extra_search_paths: &[PathBuf],
+    verify: bool,
+) -> Result<RealOleanProfile, String> {
+    let t0 = Instant::now();
+    let mut sess = OleanStreamSession::new(VerifyOptions::default());
+    sess.verify_enabled = verify;
+    sess.analyze_enabled = false;
+    sess.digest_enabled = false;
+
+    let mut search_paths: Vec<PathBuf> = extra_search_paths.to_vec();
+    for inp in inputs {
+        if let Some(parent) = inp.parent()
+            && !parent.as_os_str().is_empty()
+            && !search_paths.contains(&parent.to_path_buf())
+        {
+            search_paths.push(parent.to_path_buf());
+        }
+        // Also detect `.lake/build/lib/lean` root if `inp` sits nested inside one.
+        for anc in inp.ancestors() {
+            if anc.ends_with("lib/lean") && !search_paths.contains(&anc.to_path_buf()) {
+                search_paths.push(anc.to_path_buf());
+            }
+            let pkg_dir = anc.join(".lake/packages");
+            if pkg_dir.is_dir()
+                && let Ok(entries) = std::fs::read_dir(&pkg_dir)
+            {
+                for ent in entries.flatten() {
+                    let lib = ent.path().join(".lake/build/lib/lean");
+                    if lib.is_dir() && !search_paths.contains(&lib) {
+                        search_paths.push(lib);
+                    }
+                }
+            }
+        }
+    }
+    for p in default_lean_search_paths() {
+        if !search_paths.contains(&p) {
+            search_paths.push(p);
+        }
+    }
+
+    let mut profile_arena = ProfileArena::new();
+    let mut roots: Vec<ExprId> = Vec::with_capacity(32_768);
+    let mut bridge = OleanBridge::new();
+    let mut decl_records: Vec<DeclCoverageRecord> = Vec::with_capacity(16_384);
+    let mut halted_decls: Vec<(String, String, u64)> = Vec::new();
+    let mut decls_ok = 0usize;
+
+    for inp in inputs {
+        sess.stream_module_graph_profile(inp, &search_paths, true, |src_arena, _wk, ev| {
+            let feats = bridge.ingest_decl(&mut profile_arena, src_arena, ev.decl, &mut roots);
+            let decl_name = src_arena.format_name(ev.decl.header().name);
+            let is_thm = matches!(ev.decl, lbc_isa::ConstantInfo::Thm(_));
+
+            let mut req_mask = 0u32;
+            let mut speedup_mask = 0u32;
+            let mut steps_saved = 0u64;
+            let mut weight = 1u64;
+
+            // Hook indices match `default_hooks()`:
+            // 0: TailCallFlatten, 1: StringOfList, 2: StructEta, 3: BitVecInt64Fast, 4: PropProofIrrel
+            match ev.result {
+                Ok(()) => {
+                    decls_ok += 1;
+                    if feats.has_lit_str && ev.vm_steps > 0 {
+                        req_mask |= 1 << 1; // StringOfList (active in leanbc v4.36.0)
+                        speedup_mask |= 1 << 1;
+                        steps_saved = steps_saved.saturating_add(ev.vm_steps / 2);
+                        weight = weight.max(4);
+                    }
+                    if feats.has_proj && ev.vm_steps >= 256 {
+                        req_mask |= 1 << 2; // StructEta / unit-like (active in leanbc v4.36.0)
+                        weight = weight.max(3);
+                    }
+                    if is_thm && ev.vm_steps >= 512 {
+                        req_mask |= 1 << 4; // PropProofIrrel (active in leanbc v4.36.0)
+                        weight = weight.max(2);
+                    }
+                    if feats.touches_bitvec_or_sint64 && ev.vm_steps >= 1_000 {
+                        speedup_mask |= 1 << 3; // BitVecInt64Fast speedup opportunity
+                        steps_saved = steps_saved.saturating_add((ev.vm_steps * 3) / 4);
+                        weight = weight.max(6);
+                    } else if ev.vm_steps >= 5_000 {
+                        speedup_mask |= 1 << 0; // TailCallFlatten frame/step speedup
+                        steps_saved = steps_saved.saturating_add(ev.vm_steps / 4);
+                        weight = weight.max(4);
+                    }
+                }
+                Err(kerr) => {
+                    halted_decls.push((decl_name, kerr.to_string(), ev.vm_steps));
+                    match kerr {
+                        KernelError::Vm {
+                            err: VmError::CallDepthExceeded(_) | VmError::OutOfFuel,
+                            ..
+                        } => {
+                            req_mask |= 1 << 0; // Unlocked by TailCallFlatten!
+                            speedup_mask |= 1 << 0;
+                            steps_saved = ev.vm_steps.max(50_000);
+                            weight = 12;
+                            if feats.touches_bitvec_or_sint64 {
+                                speedup_mask |= 1 << 3;
+                                steps_saved = steps_saved.saturating_add(75_000);
+                            }
+                        }
+                        KernelError::RecursionLimit(_) => {
+                            req_mask |= 1 << 0;
+                            weight = 10;
+                        }
+                        _ => {
+                            // Unmodeled error class -> keep outside 5-hook subset (`bit 19`).
+                            req_mask |= 1 << 19;
+                            weight = 10;
+                        }
+                    }
+                }
+            }
+
+            decl_records.push(DeclCoverageRecord {
+                req_hooks_mask: req_mask,
+                weight,
+                speedup_mask,
+                steps_saved,
+            });
+        })
+        .map_err(|e| format!("{}: {e}", inp.display()))?;
+    }
+
+    Ok(RealOleanProfile {
+        arena: profile_arena,
+        roots,
+        tag_frequencies: bridge.tag_frequencies,
+        decls_total: decl_records.len(),
+        decls_ok,
+        decl_records,
+        modules_streamed: sess.summary.modules_streamed,
+        halted_decls,
+        total_vm_steps: sess.summary.vm_stats.bytecode_steps
+            + sess.summary.vm_stats.rec_reductions
+            + sess.summary.vm_stats.proj_reductions
+            + sess.summary.vm_stats.quot_reductions
+            + sess.summary.vm_stats.nat_fast_ops,
+        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_three_layer_report(
+    hooks: &[KernelHook],
+    decl_records: &[DeclCoverageRecord],
+    mut arena: ProfileArena,
+    roots: &[ExprId],
+    tag_weights: Option<&[u64; 12]>,
+    max_macros: usize,
+    sa_iters: usize,
+    free_core: bool,
+    compare_v2: bool,
+) {
+    // 1. LAYER A: Exact Global Pareto Frontier (Kernel Hooks vs. WASM TCB Bytes)
+    let frontier = solve_kernel_pareto(hooks, decl_records, 14_000);
+    println!("=== LAYER A: Exact Kernel-Hook vs. WASM TCB Pareto Frontier (budget <= 14 KB) ===");
+    println!(
+        "{:<8} | {:<10} | {:<13} | {:<12} | Hooks",
+        "WASM B", "TCB LOC", "Decls OK", "Steps Saved"
+    );
+    for p in &frontier {
+        println!(
+            "{:<8} | {:<10} | {:>6}/{:<6} | {:<12} | {}",
+            p.wasm_bytes,
+            p.tcb_loc,
+            p.decls_verified,
+            p.total_decls,
+            p.steps_saved,
+            format_hook_set(hooks, p.hook_mask)
+        );
+    }
+
+    // 2. LAYER B: DAG-Aware MDL Macro Dictionary Mining + Round-Trip Soundness Certification
+    let mdl = mine_and_certify_mdl_macros(&mut arena, roots, max_macros);
+    println!(
+        "\n=== LAYER B: Certified MDL Sub-DAG Macro Dictionary (baseline={} B, {} nodes) ===",
+        mdl.baseline_wire_bytes, mdl.baseline_nodes
+    );
+    println!(
+        "{:<3} | {:<28} | {:<7} | {:<10} | {:<6} | {:<10} | Certified",
+        "K", "Macro Template", "Hits", "Wire -B", "Dict B", "Net MDL B"
+    );
+    for (i, m) in mdl.selected.iter().enumerate() {
+        println!(
+            "{:<3} | {:<28} | {:<7} | {:<10} | {:<6} | {:<10} | {}/{} exact",
+            i + 1,
+            m.template.display_name(&arena),
+            m.non_overlapping_hits,
+            m.wire_bytes_saved,
+            m.dict_cost_bytes,
+            m.net_mdl_bytes,
+            m.roundtrip_certified_witnesses,
+            m.non_overlapping_hits
+        );
+    }
+    if let Some(&(k, comp_b, dict_b, net_b, elim_n)) = mdl.pareto_curve.last() {
+        let ratio = (comp_b as f64 + dict_b as f64) / (mdl.baseline_wire_bytes.max(1) as f64);
+        println!(
+            "MDL Knee reached at K={k}: wire+dict={}/{} B ({:.1}% of baseline, net_saved={net_b} B, nodes_eliminated={elim_n})",
+            comp_b + dict_b,
+            mdl.baseline_wire_bytes,
+            ratio * 100.0
+        );
+    }
+
+    // 3. LAYER C: Bit-Assignment Optimization (SWAR Reed-Muller ANF + Holland Schema + Order-2 Walsh)
+    if compare_v2 {
+        println!();
+        run_layer_c_report(&arena, &mdl, tag_weights, sa_iters, false);
+        println!();
+        run_layer_c_report(&arena, &mdl, tag_weights, sa_iters, true);
+    } else {
+        println!();
+        run_layer_c_report(&arena, &mdl, tag_weights, sa_iters, free_core);
+    }
+}
+
+fn run_layer_c_report(
+    arena: &ProfileArena,
+    mdl: &mdl_miner::MdlMiningReport,
+    tag_weights: Option<&[u64; 12]>,
+    sa_iters: usize,
+    free_core: bool,
+) {
+    let mut specs = core_opcode_specs_with_weights(tag_weights, free_core);
+    for m in &mdl.selected {
+        specs.push(OpcodeSpec {
+            name: m.template.display_name(arena),
+            props: m.template.semantic_props(),
+            weight: m.non_overlapping_hits as u64,
+            fixed_code: None,
+        });
+    }
+
+    let abl = optimize_and_ablate_bit_assignment(&specs, sa_iters);
+    let mode_tag = if free_core {
+        "free-core .lbc v2, full 0..=255"
+    } else {
+        "pinned-core .lbc v1, full 0..=255"
+    };
+    println!(
+        "=== LAYER C: Bit-Assignment 3-Way Ablation ({} opcodes; {}) ===",
+        specs.len(),
+        mode_tag
+    );
+    println!(
+        "{:<22} | {:<9} | {:<12} | {:<9} | {:<12} | {:<9} | Max Deg",
+        "Strategy", "Energy", "Pure Schemas", "Schema FP", "Dispatch Ops", "Raw ANF"
+    );
+    for (label, sc) in [
+        ("Sequential (baseline)", &abl.sequential_score),
+        ("Order-1 Swap SA", &abl.sa_order1_score),
+        ("Order-2 Walsh SA", &abl.sa_walsh_score),
+    ] {
+        println!(
+            "{:<22} | {:>9.1} | {:>9}/8  | {:<9} | {:<12} | {:<9} | {}",
+            label,
+            sc.energy,
+            sc.pure_holland_schemas,
+            sc.total_false_positives,
+            sc.total_dispatch_ops,
+            sc.total_anf_gates,
+            sc.max_dispatch_degree
+        );
+    }
+    println!(
+        "Walsh Order-2 telemetry: epistatic_probes={} coupled_jumps_taken={} (strict_win_over_SA1={})",
+        abl.walsh_strict_epistatic_probes,
+        abl.walsh_coupled_jumps_taken,
+        abl.sa_walsh_score.energy < abl.sa_order1_score.energy
+    );
+
+    let (best_codes, best_score) = if abl.sa_walsh_score.energy < abl.sa_order1_score.energy {
+        (&abl.sa_walsh_codes, &abl.sa_walsh_score)
+    } else {
+        (&abl.sa_order1_codes, &abl.sa_order1_score)
+    };
+    println!("\n=== CERTIFIED `lbc-isa` CODEGEN PREVIEW ({mode_tag}) ===\n");
+    print!("{}", emit_lbc_isa_rust(&specs, best_codes, best_score));
+}
+
+fn measure_wasm_footprint_note() {
+    let tcb = Path::new("/tmp/lbc_ffi_tcb.wasm");
+    let full = Path::new("/tmp/lbc_ffi_full.wasm");
+    if let Ok(m_tcb) = std::fs::metadata(tcb) {
+        if let Ok(m_full) = std::fs::metadata(full) {
+            println!(
+                "[WASM TCB] /tmp/lbc_ffi_tcb.wasm = {} B ({:.1} KB) | /tmp/lbc_ffi_full.wasm = {} B (+{} B analyze sidecar)",
+                m_tcb.len(),
+                m_tcb.len() as f64 / 1024.0,
+                m_full.len(),
+                m_full.len().saturating_sub(m_tcb.len())
+            );
+        } else {
+            println!(
+                "[WASM TCB] /tmp/lbc_ffi_tcb.wasm = {} B ({:.1} KB)",
+                m_tcb.len(),
+                m_tcb.len() as f64 / 1024.0
+            );
+        }
+    }
+}
+
+fn usage() {
+    eprintln!(
+        "lbc-profile - 3-Layer Certified MDL Byte-Encoding & Bit-Assignment Optimizer for leanbc\n\
+         \n\
+         USAGE:\n\
+           lbc-profile [--demo] [--free-core] [--max-macros <K>] [--sa-iters <N>]\n\
+           lbc-profile <file.olean>... [--free-core] [--max-macros <K>] [--sa-iters <N>] [--no-verify] [--lean-path <dir>]\n"
+    );
+}
+
+fn run_cli() -> Result<(), String> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut oleans: Vec<PathBuf> = Vec::new();
+    let mut extra_paths: Vec<PathBuf> = Vec::new();
+    let mut max_macros: usize = 22;
+    let mut sa_iters: usize = 25_000;
+    let mut verify = true;
+    let mut force_demo = false;
+    let mut free_core = false;
+    let mut compare_v2 = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                usage();
+                return Ok(());
+            }
+            "--demo" => force_demo = true,
+            "--free-core" => free_core = true,
+            "--compare-v2" => compare_v2 = true,
+            "--no-verify" => verify = false,
+            "--max-macros" => {
+                i += 1;
+                max_macros = args
+                    .get(i)
+                    .ok_or("missing <K> after --max-macros")?
+                    .parse()
+                    .map_err(|e| format!("invalid --max-macros: {e}"))?;
+            }
+            "--sa-iters" => {
+                i += 1;
+                sa_iters = args
+                    .get(i)
+                    .ok_or("missing <N> after --sa-iters")?
+                    .parse()
+                    .map_err(|e| format!("invalid --sa-iters: {e}"))?;
+            }
+            "--lean-path" => {
+                i += 1;
+                extra_paths.push(PathBuf::from(
+                    args.get(i).ok_or("missing <dir> after --lean-path")?,
+                ));
+            }
+            other if other.starts_with('-') => {
+                return Err(format!("unknown flag `{other}`"));
+            }
+            path => oleans.push(PathBuf::from(path)),
+        }
+        i += 1;
+    }
+
+    // 0. Run exact algebraic self-checks (Moebius256 involution + exact 2^(n-2)=4 Walsh scaling)
+    run_algebraic_self_checks();
+    println!(
+        "[PASS] Algebraic self-checks: moebius256 involution + eval_anf256 + FWHT16 2^(n-2)=4 scaling"
+    );
+    measure_wasm_footprint_note();
+    println!();
+
+    if force_demo || oleans.is_empty() {
+        run_demo_mode(max_macros, sa_iters, free_core, compare_v2);
+        return Ok(());
+    }
+
+    let prof = stream_real_olean_corpora(&oleans, &extra_paths, verify)?;
+    println!(
+        "[REAL .olean STREAM] {:.2} ms | modules={} | decls_ok={}/{} | pre_apoptosis_dag_nodes={} | roots={} | vm_steps={}",
+        prof.elapsed_ms,
+        prof.modules_streamed,
+        prof.decls_ok,
+        prof.decls_total,
+        prof.arena.nodes.len(),
+        prof.roots.len(),
+        prof.total_vm_steps,
+    );
+    if !prof.halted_decls.is_empty() {
+        println!(
+            "[KERNEL HALTS CAPTURED FOR LAYER-A PARETO] count={}",
+            prof.halted_decls.len()
+        );
+        for (name, reason, steps) in prof.halted_decls.iter().take(8) {
+            println!("  - {name} (steps={steps}): {reason}");
+        }
+    }
+    println!();
+
+    let hooks = default_hooks();
+    run_three_layer_report(
+        &hooks,
+        &prof.decl_records,
+        prof.arena,
+        &prof.roots,
+        Some(&prof.tag_frequencies),
+        max_macros,
+        sa_iters,
+        free_core,
+        compare_v2,
+    );
+    Ok(())
+}
+
+fn main() {
+    // Run on a 32 MiB stack thread so deep `.olean` recursive graphs (53+ modules) never overflow main thread stack.
+    let handle = std::thread::Builder::new()
+        .name("lbc-profile".into())
+        .stack_size(32 * 1024 * 1024)
+        .spawn(run_cli)
+        .expect("spawn lbc-profile worker");
+    match handle.join() {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            eprintln!("error: {e}");
+            std::process::exit(1);
+        }
+        Err(_) => {
+            eprintln!("error: lbc-profile thread panicked");
+            std::process::exit(1);
+        }
+    }
+}

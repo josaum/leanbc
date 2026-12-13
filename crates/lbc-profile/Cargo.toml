@@ -1,0 +1,12 @@
+[package]
+name = "lbc-profile"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+# Zero third-party dependencies — workspace crates only (strictly outside TCB).
+lbc-isa = { path = "../lbc-isa" }
+lbc-vm = { path = "../lbc-vm" }
+lbc-kernel = { path = "../lbc-kernel" }
+lbc-olean = { path = "../lbc-olean" }

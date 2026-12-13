@@ -10,4 +10,4 @@ pub use mmap::{FileBytes, read_file};
 pub use reader::{
     OleanError, OleanHeader, OleanReader, RawConstantInfo, RawExpr, RawLevel, RawModule, RawName,
 };
-pub use stream::{OleanStreamSession, StreamError, StreamSummary};
+pub use stream::{DeclProfileEvent, OleanStreamSession, StreamError, StreamSummary};

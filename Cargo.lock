@@ -54,6 +54,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "lbc-profile"
+version = "0.1.0"
+dependencies = [
+ "lbc-isa",
+ "lbc-kernel",
+ "lbc-olean",
+ "lbc-vm",
+]
+
+[[package]]
 name = "lbc-vm"
 version = "0.1.0"
 dependencies = [
