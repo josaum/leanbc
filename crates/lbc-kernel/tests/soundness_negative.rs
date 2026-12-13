@@ -1652,49 +1652,9 @@ fn rejects_unit_like_defeq_for_one_field_structure() {
     assert!(matches!(err, KernelError::TypeMismatch { .. }), "got {err:?}");
 }
 
-struct StringMiniPrelude {
-    nat_id: ConstId,
-    list_id: ConstId,
-    list_nil_id: ConstId,
-    list_cons_id: ConstId,
-    char_id: ConstId,
-    char_of_nat_id: ConstId,
-    string_id: ConstId,
-    string_mk_id: ConstId,
-    string_of_list_id: ConstId,
-    eq_id: ConstId,
-    eq_refl_id: ConstId,
-    next_id: u32,
-}
-
-#[derive(Copy, Clone, Eq, PartialEq)]
-enum StringPreludeMode {
-    Valid,
-    ForgedOfListType,
-    ForgedOfListLevelParam,
-    ForgedListConsType,
-    StuckOfList,
-}
-
-fn build_string_mini_prelude(b: &mut Bundle, mode: StringPreludeMode) -> StringMiniPrelude {
-    let z = b.arena.lvl_zero();
-    let one = b.arena.lvl_succ(z);
-    let prop = b.arena.mk_sort(z);
-    let type0 = b.arena.mk_sort(one);
-    let u_name = b.arena.mk_name_path("u");
-    let u0 = b.arena.lvl_param(0);
-    let sort_u = b.arena.mk_sort(u0);
-    let u0_succ = b.arena.lvl_succ(u0);
-    let sort_u1 = b.arena.mk_sort(u0_succ);
-
+fn build_nat_mini_prelude(b: &mut Bundle) -> ConstId {
+    let (_, type0) = mk_prop_and_type(b);
     let a_n = b.arena.mk_name_path("a");
-    let alpha_n = b.arena.mk_name_path("α");
-    let h_n = b.arena.mk_name_path("h");
-    let t_n = b.arena.mk_name_path("t");
-    let b0 = b.arena.mk_bvar(0);
-    let b1 = b.arena.mk_bvar(1);
-    let b2 = b.arena.mk_bvar(2);
-
     // 0: Nat, 1: Nat.zero, 2: Nat.succ
     let nat_id = ConstId(0);
     let nat_zero_id = ConstId(1);
@@ -1743,6 +1703,173 @@ fn build_string_mini_prelude(b: &mut Bundle, mode: StringPreludeMode) -> StringM
         num_fields: 1,
         is_unsafe: false,
     }));
+    nat_id
+}
+
+struct NatFixture {
+    bundle: Bundle,
+    wk: lbc_vm::WellKnown,
+    meta: lbc_isa::ConstMetaTable,
+    scratch: lbc_kernel::KernelScratch,
+}
+
+impl NatFixture {
+    fn new() -> Self {
+        let mut bundle = Bundle::new();
+        build_nat_mini_prelude(&mut bundle);
+        verify_bundle(&mut bundle, VerifyOptions::default()).expect("Nat prelude must verify");
+        let (wk, meta) = lbc_vm::WellKnown::resolve_with_meta(&bundle.arena, &bundle.decls);
+        Self {
+            bundle,
+            wk,
+            meta,
+            scratch: lbc_kernel::KernelScratch::new(),
+        }
+    }
+
+    fn checker(&mut self, fuel: u64) -> lbc_kernel::TypeChecker<'_, '_> {
+        lbc_kernel::TypeChecker::new(
+            &mut self.bundle.arena,
+            &self.bundle.decls,
+            &self.meta,
+            &self.bundle.code,
+            &self.wk,
+            &mut self.scratch,
+            VerifyOptions {
+                fuel_per_decl: fuel,
+                ..VerifyOptions::default()
+            },
+        )
+    }
+}
+
+#[test]
+fn nat_offsets_preserve_the_base_and_residual_successors() {
+    let mut fixture = NatFixture::new();
+    let mut tc = fixture.checker(1_000_000);
+    let nat = tc.arena.mk_const(tc.wk.nat.unwrap(), &[]);
+    let succ = tc.arena.mk_const(tc.wk.nat_succ.unwrap(), &[]);
+    let x = tc.push_local(nat, None);
+    let y = tc.push_local(nat, None);
+    let alias = tc.push_local(nat, Some(x));
+    let (mut a, mut b, mut c) = (x, alias, y);
+    for _ in 0..4096 {
+        a = tc.arena.mk_app(succ, a);
+        b = tc.arena.mk_app(succ, b);
+        c = tc.arena.mk_app(succ, c);
+    }
+    assert!(tc.is_def_eq(a, b).unwrap());
+    assert!(!tc.is_def_eq(a, c).unwrap());
+    let extra = tc.arena.mk_app(succ, b);
+    assert!(!tc.is_def_eq(extra, a).unwrap());
+}
+
+#[test]
+fn nat_offsets_compare_literals_in_both_directions_without_truncation() {
+    use lbc_isa::BigNat;
+    let mut fixture = NatFixture::new();
+    let mut tc = fixture.checker(1_000_000);
+    let nat = tc.arena.mk_const(tc.wk.nat.unwrap(), &[]);
+    let succ = tc.arena.mk_const(tc.wk.nat_succ.unwrap(), &[]);
+    let zero = tc.arena.mk_const(tc.wk.nat_zero.unwrap(), &[]);
+    let lit_zero = tc.arena.mk_lit_nat(BigNat::ZERO);
+    assert!(tc.is_def_eq(lit_zero, zero).unwrap());
+
+    // Keep the base behind a local let so the VM cannot fold the whole chain.
+    let mut chain = tc.push_local(nat, Some(zero));
+    for _ in 0..4096 {
+        chain = tc.arena.mk_app(succ, chain);
+    }
+    let n = tc.arena.mk_lit_nat(BigNat::from_u64(4096));
+    let less = tc.arena.mk_lit_nat(BigNat::from_u64(4095));
+    let before = tc.arena.exprs.len();
+    assert!(tc.is_def_eq(n, chain).unwrap());
+    assert_eq!(
+        tc.arena.exprs.len(),
+        before,
+        "interned predecessor literals"
+    );
+    assert!(!tc.is_def_eq(chain, less).unwrap());
+    assert!(!tc.is_def_eq(lit_zero, chain).unwrap());
+
+    let max = tc.arena.mk_lit_nat(BigNat::from_u64(u64::MAX));
+    let alias = tc.push_local(nat, Some(max));
+    let incremented = tc.arena.mk_app(succ, alias);
+    let big = tc.arena.mk_lit_nat(BigNat::from_limbs(vec![0, 1]));
+    assert!(tc.is_def_eq(incremented, big).unwrap());
+    assert!(!tc.is_def_eq(incremented, lit_zero).unwrap());
+}
+
+#[test]
+fn nat_offsets_charge_fuel_even_for_cached_successors() {
+    let mut fixture = NatFixture::new();
+    let mut tc = fixture.checker(1_000_000);
+    let nat = tc.arena.mk_const(tc.wk.nat.unwrap(), &[]);
+    let succ = tc.arena.mk_const(tc.wk.nat_succ.unwrap(), &[]);
+    let mut a = tc.push_local(nat, None);
+    let mut b = tc.push_local(nat, None);
+    for _ in 0..32 {
+        a = tc.arena.mk_app(succ, a);
+        b = tc.arena.mk_app(succ, b);
+        assert_eq!(tc.whnf_core(a).unwrap(), a);
+        assert_eq!(tc.whnf_core(b).unwrap(), b);
+    }
+    // Reuse exactly the same local context and warmed WHNF cache.
+    let mut tc = fixture.checker(8);
+    assert!(matches!(
+        tc.is_def_eq(a, b),
+        Err(KernelError::Vm {
+            err: lbc_vm::VmError::OutOfFuel,
+            ..
+        })
+    ));
+}
+
+struct StringMiniPrelude {
+    nat_id: ConstId,
+    list_id: ConstId,
+    list_nil_id: ConstId,
+    list_cons_id: ConstId,
+    char_id: ConstId,
+    char_of_nat_id: ConstId,
+    string_id: ConstId,
+    string_mk_id: ConstId,
+    string_of_list_id: ConstId,
+    eq_id: ConstId,
+    eq_refl_id: ConstId,
+    next_id: u32,
+}
+
+#[derive(Copy, Clone, Eq, PartialEq)]
+enum StringPreludeMode {
+    Valid,
+    ForgedOfListType,
+    ForgedOfListLevelParam,
+    ForgedListConsType,
+    StuckOfList,
+}
+
+fn build_string_mini_prelude(b: &mut Bundle, mode: StringPreludeMode) -> StringMiniPrelude {
+    let z = b.arena.lvl_zero();
+    let one = b.arena.lvl_succ(z);
+    let prop = b.arena.mk_sort(z);
+    let type0 = b.arena.mk_sort(one);
+    let u_name = b.arena.mk_name_path("u");
+    let u0 = b.arena.lvl_param(0);
+    let sort_u = b.arena.mk_sort(u0);
+    let u0_succ = b.arena.lvl_succ(u0);
+    let sort_u1 = b.arena.mk_sort(u0_succ);
+
+    let a_n = b.arena.mk_name_path("a");
+    let alpha_n = b.arena.mk_name_path("α");
+    let h_n = b.arena.mk_name_path("h");
+    let t_n = b.arena.mk_name_path("t");
+    let b0 = b.arena.mk_bvar(0);
+    let b1 = b.arena.mk_bvar(1);
+    let b2 = b.arena.mk_bvar(2);
+
+    let nat_id = build_nat_mini_prelude(b);
+    let nat_c = b.arena.mk_const(nat_id, &[]);
 
     // 3: List.{u}, 4: List.nil.{u}, 5: List.cons.{u}
     let list_id = ConstId(3);

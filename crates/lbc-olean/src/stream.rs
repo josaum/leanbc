@@ -1768,6 +1768,58 @@ mod tests {
     }
 
     #[test]
+    fn symbolic_nat_offsets_from_prelude() {
+        let paths = default_lean_search_paths();
+        let Some(prelude) = paths
+            .iter()
+            .map(|p| p.join("Init/Prelude.olean"))
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(move || {
+                let mut sess = OleanStreamSession::default();
+                sess.stream_module_graph(&prelude, &paths).unwrap();
+                let mut scratch = KernelScratch::new();
+                let mut tc = lbc_kernel::TypeChecker::new(
+                    &mut sess.arena,
+                    &sess.decls,
+                    &sess.meta,
+                    &sess.code.words,
+                    &sess.wk,
+                    &mut scratch,
+                    sess.opts,
+                );
+                let nat = tc.arena.mk_const(tc.wk.nat.unwrap(), &[]);
+                let add = tc.arena.mk_const(tc.wk.nat_add.unwrap(), &[]);
+                let x = tc.push_local(nat, None);
+                let mut plus = |a, n| {
+                    let f = tc.arena.mk_app(add, a);
+                    let k = tc.arena.mk_lit_nat(BigNat::from_u64(n));
+                    tc.arena.mk_app(f, k)
+                };
+                // The symbolic equality in SwissTable's resize budget proof.
+                let inner = plus(x, 8);
+                let nested = plus(inner, 4115);
+                let flat = plus(x, 4123);
+                let extra = plus(x, 4124);
+                assert!(tc.is_def_eq(nested, flat).unwrap());
+                assert!(!tc.is_def_eq(extra, nested).unwrap());
+
+                // Nat.add reduces on its second argument. Commutativity needs a proof.
+                let eight = tc.arena.mk_lit_nat(BigNat::from_u64(8));
+                let left = tc.arena.mk_app(add, eight);
+                let swapped = tc.arena.mk_app(left, x);
+                assert!(!tc.is_def_eq(inner, swapped).unwrap());
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    #[test]
     fn olean_pre_apoptosis_digest_sees_live_theorem_proof_bodies() {
         let handle = std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
