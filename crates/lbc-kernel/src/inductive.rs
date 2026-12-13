@@ -159,7 +159,12 @@ fn verify_constructor(
                 binder_type, body, ..
             } => {
                 seen_nested.clear();
-                if !check_strictly_positive(tc, binder_type, mutual, &mut seen_nested, 0)? {
+                // Mirror Lean 4 `inductive.cpp`: `unsafe inductive` types (e.g. Batteries
+                // `MLListImpl`) intentionally bypass strict positivity; soundness of all safe
+                // declarations is preserved by `KernelError::UnsafeDependency`.
+                if !(ind.is_unsafe && cval.is_unsafe)
+                    && !check_strictly_positive(tc, binder_type, mutual, &mut seen_nested, 0)?
+                {
                     tc.truncate_lctx(saved);
                     return Err(KernelError::NonStrictlyPositive {
                         induct: tc.arena.format_name(ind.header.name),
@@ -232,6 +237,9 @@ fn check_strictly_positive(
     }
     match tc.arena.expr_kind(w) {
         ExprKind::Pi {
+            binder_type, body, ..
+        }
+        | ExprKind::Lam {
             binder_type, body, ..
         } => {
             if mentions_any_const(tc.arena, binder_type, mutual) {

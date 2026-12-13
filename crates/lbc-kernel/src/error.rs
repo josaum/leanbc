@@ -69,7 +69,7 @@ pub enum KernelError {
         reason: &'static str,
     },
     MissingWellKnown(&'static str),
-    RecursionLimit(String),
+    RecursionLimit(&'static str),
 }
 
 impl From<VmError> for KernelError {

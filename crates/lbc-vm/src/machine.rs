@@ -241,7 +241,6 @@ enum WhnfFrame<'a> {
         succ_count: u64,
         tried_full: bool,
         orig_arg: ExprId,
-        prev_in_extract_nat: bool,
     },
 }
 
@@ -263,7 +262,6 @@ pub struct Vm<'a, 'c> {
     pub caches: &'c mut VmCaches,
     pub fuel: u64,
     pub call_depth: u32,
-    in_extract_nat: bool,
     pub stats: VmStats,
 }
 
@@ -286,7 +284,6 @@ impl<'a, 'c> Vm<'a, 'c> {
             caches,
             fuel: cfg.fuel,
             call_depth: 0,
-            in_extract_nat: false,
             stats: VmStats::default(),
         }
     }
@@ -347,19 +344,20 @@ impl<'a, 'c> Vm<'a, 'c> {
         };
         let cmeta = self.meta.get(cid);
         if (cmeta & CM_IS_NAT_BUILTIN) != 0 && args.len() >= 2 {
-            // Try O(1) BigNat kernel reduction (allowing full `whnf` on arguments without
-            // unfolding `cid` itself via `in_extract_nat`) before ever δ-unfolding a Nat
-            // builtin into its unary Peano `Nat.rec` / `Nat.brecOn` body.
-            let mut app = arena.mk_const(cid, lvls);
-            for &a in args {
-                app = arena.mk_app(app, a);
-            }
-            let prev_in = self.in_extract_nat;
-            self.in_extract_nat = true;
-            let reduced = self.whnf_impl(arena, app, true, k_hook)?;
-            self.in_extract_nat = prev_in;
-            if reduced != app {
-                return Ok(Some(reduced));
+            let tag = WellKnownTag::from_meta(cmeta);
+            if tag != WellKnownTag::NatSucc {
+                if let Some(a) = self.extract_nat_whnf(arena, args[0], k_hook)? {
+                    if let Some(b) = self.extract_nat_whnf(arena, args[1], k_hook)? {
+                        if let Some(base_res) = self.eval_nat_binop(arena, tag, &a, &b) {
+                            self.stats.nat_fast_ops += 1;
+                            let mut out = base_res;
+                            for &extra in &args[2..] {
+                                out = arena.mk_app(out, extra);
+                            }
+                            return Ok(Some(out));
+                        }
+                    }
+                }
             }
         }
         if !def.code.is_none() {
@@ -400,28 +398,21 @@ impl<'a, 'c> Vm<'a, 'c> {
         }
 
         if unfold_defs {
-            if self.in_extract_nat {
-                if let Some(c) = self.caches.whnf_nat.get(orig_expr) {
-                    self.caches.win_scratch_hits += 1;
-                    return Ok(c);
-                }
-            } else {
-                if !orig_expr.is_scratch() {
-                    let (hit, probes) = self.caches.perm_whnf.get_instrumented(orig_expr);
-                    self.caches.win_lookups += 1;
-                    self.caches.win_probes += probes as u64;
-                    if let Some(c) = hit {
-                        self.caches.win_perm_hits += 1;
-                        return Ok(c);
-                    }
-                }
-                let (hit, probes) = self.caches.whnf.get_instrumented(orig_expr);
+            if !orig_expr.is_scratch() {
+                let (hit, probes) = self.caches.perm_whnf.get_instrumented(orig_expr);
                 self.caches.win_lookups += 1;
                 self.caches.win_probes += probes as u64;
                 if let Some(c) = hit {
-                    self.caches.win_scratch_hits += 1;
+                    self.caches.win_perm_hits += 1;
                     return Ok(c);
                 }
+            }
+            let (hit, probes) = self.caches.whnf.get_instrumented(orig_expr);
+            self.caches.win_lookups += 1;
+            self.caches.win_probes += probes as u64;
+            if let Some(c) = hit {
+                self.caches.win_scratch_hits += 1;
+                return Ok(c);
             }
         } else {
             let (hit, probes) = self.caches.whnf_core.get_instrumented(orig_expr);
@@ -437,16 +428,12 @@ impl<'a, 'c> Vm<'a, 'c> {
         if self.call_depth > 1024 {
             return Err(VmError::CallDepthExceeded(orig_expr.0));
         }
-        let saved_extract_nat = self.in_extract_nat;
         self.call_depth += 1;
         let res = self.whnf_impl_uncached(arena, orig_expr, unfold_defs, k_hook);
         self.call_depth -= 1;
-        self.in_extract_nat = saved_extract_nat;
         let res = res?;
         if unfold_defs {
-            if self.in_extract_nat {
-                self.caches.whnf_nat.insert(orig_expr, res);
-            } else if !orig_expr.is_scratch()
+            if !orig_expr.is_scratch()
                 && !res.is_scratch()
                 && !node.has_fvar()
                 && !node.has_loose_bvars()
@@ -647,10 +634,8 @@ impl<'a, 'c> Vm<'a, 'c> {
                                         continue;
                                     }
                                 }
-                            } else if args.len() >= 2 {
+                            } else if unfold_defs && args.len() >= 2 {
                                 let arg0 = args[0];
-                                let prev_in_extract_nat = self.in_extract_nat;
-                                self.in_extract_nat = true;
                                 frames.push(WhnfFrame::NatExtract {
                                     id,
                                     cmeta,
@@ -664,7 +649,6 @@ impl<'a, 'c> Vm<'a, 'c> {
                                     succ_count: 0,
                                     tried_full: false,
                                     orig_arg: arg0,
-                                    prev_in_extract_nat,
                                 });
                                 expr = arg0;
                                 unfold_defs = false;
@@ -751,9 +735,7 @@ impl<'a, 'c> Vm<'a, 'c> {
                                 }
                             }
                             CM_KIND_DEF => {
-                                if unfold_defs
-                                    && !(self.in_extract_nat && (cmeta & CM_IS_NAT_BUILTIN) != 0)
-                                {
+                                if unfold_defs {
                                     if let Some(next) = self.unfold_def_app(
                                         arena,
                                         id,
@@ -1014,7 +996,6 @@ impl<'a, 'c> Vm<'a, 'c> {
                         succ_count,
                         tried_full,
                         orig_arg,
-                        prev_in_extract_nat,
                     } => {
                         self.store_whnf_cache(arena, orig_arg, val, tried_full);
                         match self.classify_nat_head(arena, val) {
@@ -1032,7 +1013,6 @@ impl<'a, 'c> Vm<'a, 'c> {
                                     succ_count: succ_count.saturating_add(1),
                                     tried_full: false,
                                     orig_arg: inner,
-                                    prev_in_extract_nat,
                                 });
                                 expr = inner;
                                 unfold_defs = false;
@@ -1060,14 +1040,12 @@ impl<'a, 'c> Vm<'a, 'c> {
                                             succ_count: 0,
                                             tried_full: false,
                                             orig_arg: arg1,
-                                            prev_in_extract_nat,
                                         });
                                         expr = arg1;
                                         unfold_defs = false;
                                         break;
                                     }
                                     Some(a) => {
-                                        self.in_extract_nat = prev_in_extract_nat;
                                         if let Some(base_res) =
                                             self.eval_nat_binop(arena, tag, &a, &total)
                                         {
@@ -1084,45 +1062,28 @@ impl<'a, 'c> Vm<'a, 'c> {
                                 }
                             }
                             NatHead::Other => {
-                                // Only force full δ-unfolding on Nat builtin operands when the
-                                // caller asked for full `whnf` (`saved_unfold == true`). Inside
-                                // `whnf_core` (`saved_unfold == false`), keep operands lazy so
-                                // `is_def_eq` can match equal heads/sealed defs without forcing
-                                // 2^31-step Peano unfolding of open terms (e.g. `BitVec.Signed.rotate`).
-                                if !tried_full && saved_unfold {
-                                    let (h, _) = Self::split_app(arena, val);
-                                    let is_nat_head = matches!(
-                                        arena.expr_kind(h),
-                                        ExprKind::Const { id: hid, .. } if self.is_nat_builtin(hid)
-                                    );
-                                    if !is_nat_head {
-                                        frames.push(WhnfFrame::NatExtract {
-                                            id,
-                                            cmeta,
-                                            tag,
-                                            args,
-                                            orig_app,
-                                            head_whnf,
-                                            orig_head,
-                                            saved_unfold,
-                                            lhs_val,
-                                            succ_count,
-                                            tried_full: true,
-                                            orig_arg: val,
-                                            prev_in_extract_nat,
-                                        });
-                                        expr = val;
-                                        unfold_defs = true;
-                                        break;
-                                    }
+                                if !tried_full {
+                                    frames.push(WhnfFrame::NatExtract {
+                                        id,
+                                        cmeta,
+                                        tag,
+                                        args,
+                                        orig_app,
+                                        head_whnf,
+                                        orig_head,
+                                        saved_unfold,
+                                        lhs_val,
+                                        succ_count,
+                                        tried_full: true,
+                                        orig_arg: val,
+                                    });
+                                    expr = val;
+                                    unfold_defs = true;
+                                    break;
                                 }
-                                self.in_extract_nat = prev_in_extract_nat;
                             }
                         }
-                        if (cmeta & CM_KIND_MASK) == CM_KIND_DEF
-                            && saved_unfold
-                            && !(self.in_extract_nat && (cmeta & CM_IS_NAT_BUILTIN) != 0)
-                        {
+                        if (cmeta & CM_KIND_MASK) == CM_KIND_DEF && saved_unfold {
                             if let Some(next) = self.unfold_def_app(
                                 arena,
                                 id,
@@ -1159,28 +1120,21 @@ impl<'a, 'c> Vm<'a, 'c> {
             return Some(expr);
         }
         if unfold_defs {
-            if self.in_extract_nat {
-                if let Some(c) = self.caches.whnf_nat.get(expr) {
-                    self.caches.win_scratch_hits += 1;
-                    return Some(c);
-                }
-            } else {
-                if !expr.is_scratch() {
-                    let (hit, probes) = self.caches.perm_whnf.get_instrumented(expr);
-                    self.caches.win_lookups += 1;
-                    self.caches.win_probes += probes as u64;
-                    if let Some(c) = hit {
-                        self.caches.win_perm_hits += 1;
-                        return Some(c);
-                    }
-                }
-                let (hit, probes) = self.caches.whnf.get_instrumented(expr);
+            if !expr.is_scratch() {
+                let (hit, probes) = self.caches.perm_whnf.get_instrumented(expr);
                 self.caches.win_lookups += 1;
                 self.caches.win_probes += probes as u64;
                 if let Some(c) = hit {
-                    self.caches.win_scratch_hits += 1;
+                    self.caches.win_perm_hits += 1;
                     return Some(c);
                 }
+            }
+            let (hit, probes) = self.caches.whnf.get_instrumented(expr);
+            self.caches.win_lookups += 1;
+            self.caches.win_probes += probes as u64;
+            if let Some(c) = hit {
+                self.caches.win_scratch_hits += 1;
+                return Some(c);
             }
         } else {
             let (hit, probes) = self.caches.whnf_core.get_instrumented(expr);
@@ -1201,9 +1155,7 @@ impl<'a, 'c> Vm<'a, 'c> {
             return;
         }
         if unfold_defs {
-            if self.in_extract_nat {
-                self.caches.whnf_nat.insert(orig_expr, res);
-            } else if !orig_expr.is_scratch()
+            if !orig_expr.is_scratch()
                 && !res.is_scratch()
                 && !node.has_fvar()
                 && !node.has_loose_bvars()
@@ -1258,13 +1210,46 @@ impl<'a, 'c> Vm<'a, 'c> {
         Ok(None)
     }
 
-    fn split_app(arena: &Arena, mut e: ExprId) -> (ExprId, usize) {
-        let mut n = 0;
-        while let ExprKind::App { fn_expr, .. } = arena.expr_kind(e) {
-            e = fn_expr;
-            n += 1;
+    fn extract_nat_whnf<K: KRuleHook>(
+        &mut self,
+        arena: &mut Arena,
+        mut e: ExprId,
+        k_hook: &mut K,
+    ) -> Result<Option<BigNat>, VmError> {
+        let mut succs: u64 = 0;
+        loop {
+            let mut w = self.whnf_impl(arena, e, false, k_hook)?;
+            match self.classify_nat_head(arena, w) {
+                NatHead::Val(n) => {
+                    return Ok(Some(if succs == 0 {
+                        n
+                    } else {
+                        n.add(&BigNat::from_u64(succs))
+                    }));
+                }
+                NatHead::Succ(inner) => {
+                    succs = succs.saturating_add(1);
+                    e = inner;
+                    continue;
+                }
+                NatHead::Other => {}
+            }
+            w = self.whnf_impl(arena, w, true, k_hook)?;
+            match self.classify_nat_head(arena, w) {
+                NatHead::Val(n) => {
+                    return Ok(Some(if succs == 0 {
+                        n
+                    } else {
+                        n.add(&BigNat::from_u64(succs))
+                    }));
+                }
+                NatHead::Succ(inner) => {
+                    succs = succs.saturating_add(1);
+                    e = inner;
+                }
+                NatHead::Other => return Ok(None),
+            }
         }
-        (e, n)
     }
 
     #[inline]
@@ -1786,7 +1771,6 @@ impl<'a, 'c> Vm<'a, 'c> {
                         } => {
                             let cmeta = self.meta.get(id);
                             if unfold_defs
-                                && !(self.in_extract_nat && (cmeta & CM_IS_NAT_BUILTIN) != 0)
                                 && matches_schema(
                                     cmeta,
                                     SCHEMA_TAIL_JUMP_MASK,
@@ -1913,8 +1897,6 @@ impl<'a, 'c> Vm<'a, 'c> {
                             head: NeutralHead::Const { id, levels },
                             spine,
                         } if unfold_defs
-                            && !(self.in_extract_nat
-                                && (self.meta.get(id) & CM_IS_NAT_BUILTIN) != 0)
                             && matches_schema(
                                 self.meta.get(id),
                                 SCHEMA_TAIL_JUMP_MASK,
@@ -1969,11 +1951,6 @@ impl<'a, 'c> Vm<'a, 'c> {
                 }
             }
         }
-    }
-
-    #[inline(always)]
-    fn is_nat_builtin(&self, id: ConstId) -> bool {
-        (self.meta.get(id) & CM_IS_NAT_BUILTIN) != 0
     }
 }
 

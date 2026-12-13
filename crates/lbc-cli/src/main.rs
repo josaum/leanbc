@@ -50,6 +50,40 @@ fn main() {
     }
 }
 
+/// Discover `.olean` search roots for a target module, including ancestor `.lake/build/lib/lean`,
+/// all `.lake/packages/*/.lake/build/lib/lean` Lake dependencies (Mathlib, Batteries, Aesop, Qq, ...),
+/// and the active Lean toolchain's `lib/lean`.
+fn discover_search_paths(path: &Path, mut search_paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() && !search_paths.contains(&parent.to_path_buf()) {
+            search_paths.push(parent.to_path_buf());
+        }
+    }
+    let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    for anc in canon.ancestors() {
+        if anc.ends_with("lib/lean") && !search_paths.contains(&anc.to_path_buf()) {
+            search_paths.push(anc.to_path_buf());
+        }
+        let pkg_dir = anc.join(".lake/packages");
+        if pkg_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(&pkg_dir) {
+                for ent in entries.flatten() {
+                    let lib = ent.path().join(".lake/build/lib/lean");
+                    if lib.is_dir() && !search_paths.contains(&lib) {
+                        search_paths.push(lib);
+                    }
+                }
+            }
+        }
+    }
+    for p in default_lean_search_paths() {
+        if !search_paths.contains(&p) {
+            search_paths.push(p);
+        }
+    }
+    search_paths
+}
+
 /// 100% streaming, in-memory, zero-AST, zero-trace compile + analyze + proofcheck.
 fn cmd_stream(args: &[String]) -> Result<(), String> {
     let mut input: Option<String> = None;
@@ -89,17 +123,7 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
             .map_err(|e| e.to_string())?;
     } else {
         let path = PathBuf::from(&inp);
-        let mut search_paths = extra_paths;
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                search_paths.push(parent.to_path_buf());
-            }
-        }
-        for p in default_lean_search_paths() {
-            if !search_paths.contains(&p) {
-                search_paths.push(p);
-            }
-        }
+        let search_paths = discover_search_paths(&path, extra_paths);
         sess.stream_module_graph(&path, &search_paths)
             .map_err(|e| e.to_string())?;
     }
@@ -202,17 +226,7 @@ fn cmd_audit(args: &[String]) -> Result<(), String> {
 
     let inp = input.ok_or("missing <file.olean>")?;
     let path = PathBuf::from(&inp);
-    let mut search_paths = extra_paths;
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            search_paths.push(parent.to_path_buf());
-        }
-    }
-    for p in default_lean_search_paths() {
-        if !search_paths.contains(&p) {
-            search_paths.push(p);
-        }
-    }
+    let search_paths = discover_search_paths(&path, extra_paths);
 
     let mut sess = OleanStreamSession::new(VerifyOptions::default());
     sess.verify_enabled = true;

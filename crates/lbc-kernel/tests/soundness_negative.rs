@@ -2796,3 +2796,363 @@ fn certify_rewrite_accepts_defeq_shortcut_and_rejects_unsound_candidates() {
     assert_eq!(reduced, f_a);
     assert_eq!(vm.stats.rewrite_hits, 1);
 }
+
+#[test]
+fn nested_inductive_lam_type_family_positive_and_negative() {
+    // 1. Positive: `inductive Map (α : Type) (β : α → Type) : Type | empty | put (k : α) (v : β k)`
+    //    `inductive Tree (α : Type) : Type | node (m : Map α (fun _ : α => Tree α))`
+    //    Mirrors `Lean.PrefixTreeNode` (`Std.DTreeMap.Raw α (fun _ => PrefixTreeNode α β cmp)`).
+    let build = |negative_lam_domain: bool| -> Result<(), KernelError> {
+        let mut b = Bundle::new();
+        let (_, type0) = mk_prop_and_type(&mut b);
+        let a_n = b.arena.mk_name_path("α");
+        let b_n = b.arena.mk_name_path("β");
+        let k_n = b.arena.mk_name_path("k");
+        let v_n = b.arena.mk_name_path("v");
+        let m_n = b.arena.mk_name_path("m");
+        let u_n = b.arena.mk_name_path("_");
+        let b0 = b.arena.mk_bvar(0);
+        let b1 = b.arena.mk_bvar(1);
+        let b2 = b.arena.mk_bvar(2);
+
+        let map_id = ConstId(0);
+        let put_id = ConstId(1);
+        let tree_id = ConstId(2);
+        let node_id = ConstId(3);
+        let map_c = b.arena.mk_const(map_id, &[]);
+        let tree_c = b.arena.mk_const(tree_id, &[]);
+
+        // Map : (α : Type) → (β : α → Type) → Type
+        let beta_ty = b.arena.mk_pi(u_n, b0, type0, BinderInfo::Default);
+        let map_inner = b.arena.mk_pi(b_n, beta_ty, type0, BinderInfo::Default);
+        let map_ty = b.arena.mk_pi(a_n, type0, map_inner, BinderInfo::Default);
+
+        // Map.put : (α : Type) → (β : α → Type) → (k : α) → (v : β k) → Map α β
+        // under [α(3), β(2), k(1), v(0)] -> Map α β = App(App(Map, b3), b2)
+        let b3 = b.arena.mk_bvar(3);
+        let map_ab = {
+            let m1 = b.arena.mk_app(map_c, b3);
+            b.arena.mk_app(m1, b2)
+        };
+        // under [α(2), β(1), k(0)] -> β k = App(b1, b0)
+        let beta_k = b.arena.mk_app(b1, b0);
+        let p_v = b.arena.mk_pi(v_n, beta_k, map_ab, BinderInfo::Default);
+        let p_k = b.arena.mk_pi(k_n, b1, p_v, BinderInfo::Default);
+        let p_b = b.arena.mk_pi(b_n, beta_ty, p_k, BinderInfo::Default);
+        let put_ty = b.arena.mk_pi(a_n, type0, p_b, BinderInfo::Default);
+
+        // Tree : (α : Type) → Type
+        let tree_ty = b.arena.mk_pi(a_n, type0, type0, BinderInfo::Default);
+
+        // Under [α(0)]:
+        //   positive: `fun _ : α => Tree α` (under [α(1), _(0)]: domain = b0(α), body = Tree b1)
+        //   negative: `fun _ : α => (Tree α → α)` (Tree occurs negatively inside Lam body!)
+        let tree_a_under1 = b.arena.mk_app(tree_c, b1);
+        let lam_body = if negative_lam_domain {
+            b.arena.mk_pi(u_n, tree_a_under1, b2, BinderInfo::Default)
+        } else {
+            tree_a_under1
+        };
+        let lam_fam = b.arena.mk_lam(u_n, b0, lam_body, BinderInfo::Default);
+        let map_a = b.arena.mk_app(map_c, b0);
+        let field_ty = b.arena.mk_app(map_a, lam_fam);
+        // under [α(1), m(0)] -> Tree α = App(Tree, b1)
+        let tree_a_res = b.arena.mk_app(tree_c, b1);
+        let node_inner = b.arena.mk_pi(m_n, field_ty, tree_a_res, BinderInfo::Default);
+        let node_ty = b.arena.mk_pi(a_n, type0, node_inner, BinderInfo::Default);
+
+        b.decls.push(ConstantInfo::Induct(InductiveVal {
+            header: ConstantHeader {
+                id: map_id,
+                name: b.arena.mk_name_path("Map"),
+                level_params: vec![],
+                ty: map_ty,
+            },
+            num_params: 2,
+            num_indices: 0,
+            all: vec![map_id],
+            ctors: vec![put_id],
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }));
+        b.decls.push(ConstantInfo::Ctor(ConstructorVal {
+            header: ConstantHeader {
+                id: put_id,
+                name: b.arena.mk_name_path("Map.put"),
+                level_params: vec![],
+                ty: put_ty,
+            },
+            induct: map_id,
+            cidx: 0,
+            num_params: 2,
+            num_fields: 2,
+            is_unsafe: false,
+        }));
+        b.decls.push(ConstantInfo::Induct(InductiveVal {
+            header: ConstantHeader {
+                id: tree_id,
+                name: b.arena.mk_name_path("Tree"),
+                level_params: vec![],
+                ty: tree_ty,
+            },
+            num_params: 1,
+            num_indices: 0,
+            all: vec![tree_id],
+            ctors: vec![node_id],
+            num_nested: 1,
+            is_rec: true,
+            is_unsafe: false,
+            is_reflexive: false,
+        }));
+        b.decls.push(ConstantInfo::Ctor(ConstructorVal {
+            header: ConstantHeader {
+                id: node_id,
+                name: b.arena.mk_name_path("Tree.node"),
+                level_params: vec![],
+                ty: node_ty,
+            },
+            induct: tree_id,
+            cidx: 0,
+            num_params: 1,
+            num_fields: 1,
+            is_unsafe: false,
+        }));
+
+        verify_bundle(&mut b, VerifyOptions::default()).map(|_| ())
+    };
+
+    build(false).expect("strictly positive nested inductive with Lam type family must verify");
+    let err = build(true).unwrap_err();
+    assert!(
+        matches!(err, KernelError::NonStrictlyPositive { .. }),
+        "negative occurrence inside Lam type family must be rejected, got {err:?}"
+    );
+}
+
+#[test]
+fn unsafe_inductive_skips_positivity_but_blocks_safe_dependents() {
+    let run = |ind_unsafe: bool, ctor_unsafe: bool, add_safe_thm: bool| -> Result<(), KernelError> {
+        let mut b = Bundle::new();
+        let (_, type0) = mk_prop_and_type(&mut b);
+        let bad_id = ConstId(0);
+        let mk_id = ConstId(1);
+        let bad_c = b.arena.mk_const(bad_id, &[]);
+        let x_n = b.arena.mk_name_path("x");
+        let f_n = b.arena.mk_name_path("f");
+        let b0 = b.arena.mk_bvar(0);
+
+        // Non-positive field `(BadU → BadU) → BadU`
+        let neg_fn = b.arena.mk_pi(x_n, bad_c, bad_c, BinderInfo::Default);
+        let mk_ty = b.arena.mk_pi(f_n, neg_fn, bad_c, BinderInfo::Default);
+
+        b.decls.push(ConstantInfo::Induct(InductiveVal {
+            header: ConstantHeader {
+                id: bad_id,
+                name: b.arena.mk_name_path("BadU"),
+                level_params: vec![],
+                ty: type0,
+            },
+            num_params: 0,
+            num_indices: 0,
+            all: vec![bad_id],
+            ctors: vec![mk_id],
+            num_nested: 0,
+            is_rec: true,
+            is_unsafe: ind_unsafe,
+            is_reflexive: false,
+        }));
+        b.decls.push(ConstantInfo::Ctor(ConstructorVal {
+            header: ConstantHeader {
+                id: mk_id,
+                name: b.arena.mk_name_path("BadU.mk"),
+                level_params: vec![],
+                ty: mk_ty,
+            },
+            induct: bad_id,
+            cidx: 0,
+            num_params: 0,
+            num_fields: 1,
+            is_unsafe: ctor_unsafe,
+        }));
+        if add_safe_thm {
+            // Safe definition referencing unsafe `BadU` must be rejected!
+            let id_ty = b.arena.mk_pi(x_n, bad_c, bad_c, BinderInfo::Default);
+            let id_val = b.arena.mk_lam(x_n, bad_c, b0, BinderInfo::Default);
+            b.decls.push(ConstantInfo::Def(DefinitionVal {
+                header: ConstantHeader {
+                    id: ConstId(2),
+                    name: b.arena.mk_name_path("safe_use"),
+                    level_params: vec![],
+                    ty: id_ty,
+                },
+                value: id_val,
+                code: CodeOffset::NONE,
+                hints: ReducibilityHints::Regular(1),
+                safety: DefinitionSafety::Safe,
+            }));
+        }
+        verify_bundle(&mut b, VerifyOptions::default()).map(|_| ())
+    };
+
+    // 1. Both `ind.is_unsafe` and `ctor.is_unsafe` => allowed (mirrors Lean 4 `MLListImpl`).
+    run(true, true, false).expect("unsafe inductive with unsafe ctor must verify");
+    // 2. Forged safe constructor on unsafe inductive => still rejected by positivity!
+    let err_forged = run(true, false, false).unwrap_err();
+    assert!(
+        matches!(err_forged, KernelError::NonStrictlyPositive { .. }),
+        "unsafe inductive with safe ctor must not bypass positivity, got {err_forged:?}"
+    );
+    // 3. Safe declaration referencing unsafe inductive => strictly rejected!
+    let err_safe = run(true, true, true).unwrap_err();
+    assert!(
+        matches!(err_safe, KernelError::UnsafeDependency { .. }),
+        "safe def referencing unsafe inductive must be rejected, got {err_safe:?}"
+    );
+}
+
+#[test]
+fn infer_type_only_cache_isolated_from_full_infer_type() {
+    // `axiom A : Type`, `axiom B : Type`, `axiom C : Type`, `axiom f : A → B`, `axiom c : C`.
+    // Calling `infer_type_only(f c)` skips argument checking and returns `Ok(B)`.
+    // Calling `infer_type(f c)` afterward MUST NOT hit `infer_only_cache` and MUST reject `f c`!
+    let mut b = Bundle::new();
+    let (_, type0) = mk_prop_and_type(&mut b);
+    let x_n = b.arena.mk_name_path("x");
+    let a_id = ConstId(0);
+    let b_id = ConstId(1);
+    let c_id = ConstId(2);
+    let f_id = ConstId(3);
+    let cv_id = ConstId(4);
+    let a_c = b.arena.mk_const(a_id, &[]);
+    let b_c = b.arena.mk_const(b_id, &[]);
+    let c_c = b.arena.mk_const(c_id, &[]);
+    let f_c = b.arena.mk_const(f_id, &[]);
+    let cv_c = b.arena.mk_const(cv_id, &[]);
+    let f_ty = b.arena.mk_pi(x_n, a_c, b_c, BinderInfo::Default);
+
+    for (id, name, ty) in [
+        (a_id, "A", type0),
+        (b_id, "B", type0),
+        (c_id, "C", type0),
+        (f_id, "f", f_ty),
+        (cv_id, "c", c_c),
+    ] {
+        b.decls.push(ConstantInfo::Axiom(AxiomVal {
+            header: ConstantHeader {
+                id,
+                name: b.arena.mk_name_path(name),
+                level_params: vec![],
+                ty,
+            },
+            is_unsafe: false,
+        }));
+    }
+    verify_bundle(&mut b, VerifyOptions::default()).expect("axioms must verify");
+
+    let bad_app = b.arena.mk_app(f_c, cv_c);
+    let (wk, meta) = lbc_vm::WellKnown::resolve_with_meta(&b.arena, &b.decls);
+    let mut scratch = lbc_kernel::KernelScratch::new();
+    let mut tc = lbc_kernel::TypeChecker::new(
+        &mut b.arena,
+        &b.decls,
+        &meta,
+        &b.code,
+        &wk,
+        &mut scratch,
+        VerifyOptions::default(),
+    );
+    let ty_only = tc
+        .infer_type_only(bad_app)
+        .expect("infer_type_only skips argument type-check");
+    assert_eq!(ty_only, b_c);
+
+    let full_err = tc.infer_type(bad_app).unwrap_err();
+    assert!(
+        matches!(full_err, KernelError::TypeMismatch { .. }),
+        "full infer_type must never trust infer_only_cache, got {full_err:?}"
+    );
+}
+
+#[test]
+fn abbrev_unfolds_without_comparing_unused_args_in_def_eq() {
+    // `abbrev keepFirst (x y : A) : A := x`
+    // In `is_def_eq(keepFirst a b1, keepFirst a b2)`, `Abbrev` heads must unfold directly
+    // rather than invoking `try_same_head_args` (which mirrors Lean 4's `lazy_delta_reduction`
+    // and prevents `Int.casesOn` from comparing unapplied `Lam` branches on open `FVar`s).
+    let mut b = Bundle::new();
+    let (_, type0) = mk_prop_and_type(&mut b);
+    let a_id = ConstId(0);
+    let v0_id = ConstId(1);
+    let v1_id = ConstId(2);
+    let v2_id = ConstId(3);
+    let kf_id = ConstId(4);
+    let a_c = b.arena.mk_const(a_id, &[]);
+    let v0_c = b.arena.mk_const(v0_id, &[]);
+    let v1_c = b.arena.mk_const(v1_id, &[]);
+    let v2_c = b.arena.mk_const(v2_id, &[]);
+    let kf_c = b.arena.mk_const(kf_id, &[]);
+    let x_n = b.arena.mk_name_path("x");
+    let y_n = b.arena.mk_name_path("y");
+    let b1 = b.arena.mk_bvar(1);
+
+    let kf_ty_in = b.arena.mk_pi(y_n, a_c, a_c, BinderInfo::Default);
+    let kf_ty = b.arena.mk_pi(x_n, a_c, kf_ty_in, BinderInfo::Default);
+    let kf_val_in = b.arena.mk_lam(y_n, a_c, b1, BinderInfo::Default);
+    let kf_val = b.arena.mk_lam(x_n, a_c, kf_val_in, BinderInfo::Default);
+
+    for (id, name, ty) in [
+        (a_id, "A", type0),
+        (v0_id, "v0", a_c),
+        (v1_id, "v1", a_c),
+        (v2_id, "v2", a_c),
+    ] {
+        b.decls.push(ConstantInfo::Axiom(AxiomVal {
+            header: ConstantHeader {
+                id,
+                name: b.arena.mk_name_path(name),
+                level_params: vec![],
+                ty,
+            },
+            is_unsafe: false,
+        }));
+    }
+    b.decls.push(ConstantInfo::Def(DefinitionVal {
+        header: ConstantHeader {
+            id: kf_id,
+            name: b.arena.mk_name_path("keepFirst"),
+            level_params: vec![],
+            ty: kf_ty,
+        },
+        value: kf_val,
+        code: CodeOffset::NONE,
+        hints: ReducibilityHints::Abbrev,
+        safety: DefinitionSafety::Safe,
+    }));
+    verify_bundle(&mut b, VerifyOptions::default()).expect("bundle must verify");
+
+    let lhs = {
+        let e = b.arena.mk_app(kf_c, v0_c);
+        b.arena.mk_app(e, v1_c)
+    };
+    let rhs = {
+        let e = b.arena.mk_app(kf_c, v0_c);
+        b.arena.mk_app(e, v2_c)
+    };
+    let (wk, meta) = lbc_vm::WellKnown::resolve_with_meta(&b.arena, &b.decls);
+    let mut scratch = lbc_kernel::KernelScratch::new();
+    let mut tc = lbc_kernel::TypeChecker::new(
+        &mut b.arena,
+        &b.decls,
+        &meta,
+        &b.code,
+        &wk,
+        &mut scratch,
+        VerifyOptions::default(),
+    );
+    assert!(
+        tc.is_def_eq(lhs, rhs).expect("is_def_eq must succeed"),
+        "keepFirst v0 v1 ≡ keepFirst v0 v2 must hold"
+    );
+}
