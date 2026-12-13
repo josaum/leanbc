@@ -149,6 +149,23 @@ fn compile_body(
                 head = fn_expr;
             }
             let argc = args_buf.len() - start;
+            // A tail call with lambda branches can share a single environment
+            // and substitute all arguments in one pass. Leave long application
+            // spines on the iterative bytecode path.
+            if tail
+                && argc <= 16
+                && matches!(
+                    arena.expr_kind(head),
+                    ExprKind::Const { .. } | ExprKind::BVar(_)
+                )
+                && args_buf[start..]
+                    .iter()
+                    .any(|&arg| matches!(arena.expr_kind(arg), ExprKind::Lam { .. }))
+            {
+                args_buf.truncate(start);
+                cb.emit(Op::EvalExpr, e.0);
+                return;
+            }
             for &arg in &args_buf[start..] {
                 emit_lazy_arg(arena, arg, cb);
                 cb.emit(Op::Push, 0);

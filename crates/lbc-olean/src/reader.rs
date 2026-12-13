@@ -21,6 +21,7 @@ pub enum OleanError {
     UnexpectedScalar { expected: &'static str, val: usize },
     InvalidUtf8(usize),
     InvalidScalarField(&'static str, u8),
+    DuplicateDeclaration(String),
     Io(String),
 }
 
@@ -40,6 +41,7 @@ impl fmt::Display for OleanError {
             }
             Self::InvalidUtf8(o) => write!(f, "invalid UTF-8 string at offset 0x{o:x}"),
             Self::InvalidScalarField(what, v) => write!(f, "invalid {what} scalar value {v}"),
+            Self::DuplicateDeclaration(name) => write!(f, "duplicate declaration `{name}`"),
             Self::Io(msg) => write!(f, "I/O error: {msg}"),
         }
     }

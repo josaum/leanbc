@@ -10,6 +10,7 @@ pub enum KernelError {
         err: VmError,
     },
     UnknownConst(ConstId),
+    DuplicateDeclaration(String),
     UnexpectedBVar(u32),
     UnknownFVar(u32),
     LevelArityMismatch {
@@ -92,6 +93,7 @@ impl fmt::Display for KernelError {
                 }
             }
             Self::UnknownConst(c) => write!(f, "unknown constant {c}"),
+            Self::DuplicateDeclaration(name) => write!(f, "duplicate declaration `{name}`"),
             Self::UnexpectedBVar(i) => write!(f, "unbound de Bruijn index #{i}"),
             Self::UnknownFVar(i) => write!(f, "unknown local fvar #{i}"),
             Self::LevelArityMismatch {

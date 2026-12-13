@@ -233,9 +233,17 @@ pub fn instantiate_one(arena: &mut Arena, expr: ExprId, arg: ExprId) -> ExprId {
 
 /// Reverse-order substitution: `subst_rev[last]` maps to `bvar(0)` and `subst_rev[0]` maps to `bvar(n-1)`.
 pub fn instantiate_bvars_rev(arena: &mut Arena, expr: ExprId, subst_rev: &[ExprId]) -> ExprId {
-    if subst_rev.is_empty() || !arena.expr_node(expr).has_loose_bvars() {
+    let loose = arena.expr_node(expr).loose_bvars;
+    if subst_rev.is_empty() || loose == 0 {
         return expr;
     }
+    // Only the most recent binders can occur. A saturated range is a
+    // lower bound, so in that case we must preserve the full substitution.
+    let subst_rev = if loose == u16::MAX {
+        subst_rev
+    } else {
+        &subst_rev[subst_rev.len().saturating_sub(loose as usize)..]
+    };
     let n = subst_rev.len();
     if n <= 16 {
         let mut buf = [ExprId(0); 16];

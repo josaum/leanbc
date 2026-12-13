@@ -596,6 +596,7 @@ impl OleanStreamSession {
             name_id: NameId,
             const_id: ConstId,
             is_new: bool,
+            seen_private: bool,
         }
 
         let mut batch: Vec<SlotEntry> = Vec::with_capacity(pub_consts.len() + priv_consts.len());
@@ -603,64 +604,40 @@ impl OleanStreamSession {
             GenMap::with_capacity((pub_consts.len() + priv_consts.len() + 16) * 2);
         let mut new_count = 0usize;
 
-        for &cv in &pub_consts {
-            let (ci_loc, ci_hdr) = view.expect_obj(cv, "ConstantInfo")?;
-            let inner = view.ctor_obj(ci_loc, 0)?;
-            let (vloc, _) = view.expect_obj(inner, "ConstantInfo.*Val")?;
-            let cval_val = view.ctor_obj(vloc, 0)?;
-            let (cv_loc, _) = view.expect_obj(cval_val, "ConstantVal")?;
-            let nid = self.intern_name_direct(&view, view.ctor_obj(cv_loc, 0)?)?;
+        // Detect duplicates within each layer before publishing any slots.
+        // A private body may refine a public stub exactly once.
+        for (private, constants) in [(false, &pub_consts), (true, &priv_consts)] {
+            for &cv in constants {
+                let (ci_loc, ci_hdr) = view.expect_obj(cv, "ConstantInfo")?;
+                let inner = view.ctor_obj(ci_loc, 0)?;
+                let (vloc, _) = view.expect_obj(inner, "ConstantInfo.*Val")?;
+                let cval_val = view.ctor_obj(vloc, 0)?;
+                let (cv_loc, _) = view.expect_obj(cval_val, "ConstantVal")?;
+                let nid = self.intern_name_direct(&view, view.ctor_obj(cv_loc, 0)?)?;
 
-            if let Some(bidx) = local_slot.get(nid) {
-                batch[bidx as usize].ci_val = cv;
-                batch[bidx as usize].ci_tag = ci_hdr.m_tag;
-            } else {
-                let (cid, is_new) = match self.name_to_const.get(nid) {
-                    Some(existing) => (existing, false),
-                    None => {
-                        let cid = ConstId((self.decls.len() + new_count) as u32);
-                        new_count += 1;
-                        self.name_to_const.insert(nid, cid);
-                        (cid, true)
+                if let Some(bidx) = local_slot.get(nid) {
+                    let slot = &mut batch[bidx as usize];
+                    if !private || slot.seen_private {
+                        return Err(
+                            OleanError::DuplicateDeclaration(self.arena.format_name(nid)).into(),
+                        );
                     }
-                };
-                local_slot.insert(nid, batch.len() as u32);
-                batch.push(SlotEntry {
-                    ci_val: cv,
-                    ci_tag: ci_hdr.m_tag,
-                    name_id: nid,
-                    const_id: cid,
-                    is_new,
-                });
-            }
-        }
-
-        for &cv in &priv_consts {
-            let (ci_loc, ci_hdr) = view.expect_obj(cv, "ConstantInfo")?;
-            let inner = view.ctor_obj(ci_loc, 0)?;
-            let (vloc, _) = view.expect_obj(inner, "ConstantInfo.*Val")?;
-            let cval_val = view.ctor_obj(vloc, 0)?;
-            let (cv_loc, _) = view.expect_obj(cval_val, "ConstantVal")?;
-            let nid = self.intern_name_direct(&view, view.ctor_obj(cv_loc, 0)?)?;
-
-            if let Some(bidx) = local_slot.get(nid) {
-                let prev_tag = batch[bidx as usize].ci_tag;
-                // `.olean.private` upgrades public `Axiom` (`0`) / `Opaque` (`3`) stubs into
-                // their real `Def` (`1`), `Thm` (`2`), or `Opaque` (`3`) bodies.
-                let replace = ci_hdr.m_tag == 1
-                    || ci_hdr.m_tag == 2
-                    || ((prev_tag == 0 || prev_tag == 3) && ci_hdr.m_tag == 3);
-                if replace {
-                    batch[bidx as usize].ci_val = cv;
-                    batch[bidx as usize].ci_tag = ci_hdr.m_tag;
+                    slot.seen_private = true;
+                    // Def/Thm bodies replace public stubs. Opaque bodies only
+                    // replace a public Axiom or Opaque.
+                    if matches!(ci_hdr.m_tag, 1 | 2)
+                        || (matches!(slot.ci_tag, 0 | 3) && ci_hdr.m_tag == 3)
+                    {
+                        slot.ci_val = cv;
+                        slot.ci_tag = ci_hdr.m_tag;
+                    }
+                    continue;
                 }
-            } else {
                 let (cid, is_new) = match self.name_to_const.get(nid) {
                     Some(existing) => (existing, false),
                     None => {
                         let cid = ConstId((self.decls.len() + new_count) as u32);
                         new_count += 1;
-                        self.name_to_const.insert(nid, cid);
                         (cid, true)
                     }
                 };
@@ -671,6 +648,7 @@ impl OleanStreamSession {
                     name_id: nid,
                     const_id: cid,
                     is_new,
+                    seen_private: private,
                 });
             }
         }
@@ -680,6 +658,7 @@ impl OleanStreamSession {
         self.decls.reserve(new_count);
         for entry in &batch {
             if entry.is_new {
+                self.name_to_const.insert(entry.name_id, entry.const_id);
                 debug_assert_eq!(self.decls.len(), entry.const_id.0 as usize);
                 self.decls.push(ConstantInfo::Axiom(AxiomVal {
                     header: ConstantHeader {
@@ -724,6 +703,14 @@ impl OleanStreamSession {
             for entry in &batch {
                 let idx = entry.const_id.0 as usize;
                 let d = &self.decls[idx];
+                if phase == 0 && self.verify_enabled {
+                    lbc_kernel::inductive::check_rec_slot(
+                        &self.arena,
+                        &self.decls,
+                        &self.name_to_const,
+                        d,
+                    )?;
+                }
                 let matches_phase = match phase {
                     0 => matches!(d, ConstantInfo::Induct(_) | ConstantInfo::Quot(_)),
                     1 => matches!(d, ConstantInfo::Ctor(_)),
@@ -1865,8 +1852,107 @@ mod tests {
         handle.join().unwrap();
     }
 
+    // Decoding the live Init graph needs the same debug stack as the
+    // other toolchain-backed integration tests in this module.
+    fn with_lean_stack(check: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(check)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn with_prelude(check: impl FnOnce(&mut OleanStreamSession) + Send + 'static) {
+        let paths = default_lean_search_paths();
+        let Some(prelude) = paths
+            .iter()
+            .map(|p| p.join("Init/Prelude.olean"))
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        with_lean_stack(move || {
+            let mut sess = OleanStreamSession::default();
+            sess.stream_module_graph(&prelude, &paths).unwrap();
+            check(&mut sess);
+        });
+    }
+
+    #[test]
+    fn recursor_cache_uses_the_normalized_index_and_the_exact_branches() {
+        with_prelude(|sess| {
+            let rec_id = sess.const_id_by_name("Nat.rec").unwrap();
+            let a = &mut sess.arena;
+            let zero = a.lvl_zero();
+            let one = a.lvl_succ(zero);
+            let nat = a.mk_const(sess.wk.nat.unwrap(), &[]);
+            let n = a.mk_name_path("n");
+            let rec = a.mk_const(rec_id, &[one]);
+            let motive = a.mk_lam(n, nat, nat, BinderInfo::Default);
+            let var = a.mk_bvar(0);
+            let ih = a.mk_lam(n, nat, var, BinderInfo::Default);
+            let step = a.mk_lam(n, nat, ih, BinderInfo::Default);
+            let z = a.mk_lit_nat(BigNat::ZERO);
+            let alias = a.mk_let(n, nat, z, var, false);
+            let seven = a.mk_lit_nat(BigNat::from_u64(7));
+            let eight = a.mk_lit_nat(BigNat::from_u64(8));
+            let mut caches = lbc_vm::VmCaches::new();
+            let mut vm = lbc_vm::Vm::new(
+                &sess.decls,
+                &sess.meta,
+                &sess.code.words,
+                &sess.wk,
+                &mut caches,
+                lbc_vm::VmConfig { fuel: 1000 },
+            );
+            for (base, index, reductions) in [(seven, alias, 1), (seven, z, 1), (eight, alias, 2)] {
+                let call = [motive, base, step, index]
+                    .into_iter()
+                    .fold(rec, |f, x| a.mk_app(f, x));
+                assert_eq!(vm.whnf(a, call), Ok(base));
+                assert_eq!(vm.stats.rec_reductions, reductions);
+            }
+        });
+    }
+
+    #[test]
+    fn nested_arithmetic_keeps_only_the_result_until_an_operand_is_reused() {
+        with_prelude(|sess| {
+            let a = &mut sess.arena;
+            let add = a.mk_const(sess.wk.nat_add.unwrap(), &[]);
+            let big = BigNat::ONE.shl_usize(130);
+            let x = a.mk_lit_nat(big.clone());
+            let one = a.mk_lit_nat(BigNat::ONE);
+            let f = a.mk_app(add, x);
+            let inner = a.mk_app(f, one);
+            let plus = a.mk_app(add, inner);
+            let start = a.big_nats.len();
+            let mut caches = lbc_vm::VmCaches::new();
+            let mut vm = lbc_vm::Vm::new(
+                &sess.decls,
+                &sess.meta,
+                &sess.code.words,
+                &sess.wk,
+                &mut caches,
+                lbc_vm::VmConfig { fuel: 1000 },
+            );
+            for (arg, retained) in [(2, 1), (3, 3), (4, 4)] {
+                let literal = a.mk_lit_nat(BigNat::from_u64(arg));
+                let sum = a.mk_app(plus, literal);
+                let result = vm.whnf(a, sum).unwrap();
+                assert_eq!(a.big_nats.len(), start + retained);
+                assert_eq!(result, a.mk_lit_nat(big.add(&BigNat::from_u64(arg + 1))));
+            }
+        });
+    }
+
     #[test]
     fn private_opaque_upgrades_public_axiom_stub_without_taint() {
+        with_lean_stack(check_private_opaque);
+    }
+
+    fn check_private_opaque() {
         let paths = default_lean_search_paths();
         let Some(defs) = paths
             .iter()
@@ -1910,21 +1996,23 @@ mod tests {
         else {
             return;
         };
-        let mut sess = OleanStreamSession::new(VerifyOptions::default());
-        sess.digest_enabled = true;
-        let s1 = sess
-            .stream_module_graph_incremental(&prelude, &paths)
-            .expect("first incremental stream");
-        assert!(s1.modules_streamed >= 1 && s1.decls_verified > 100);
-        let first_consts = sess.last_module_consts.len();
+        with_lean_stack(move || {
+            let mut sess = OleanStreamSession::new(VerifyOptions::default());
+            sess.digest_enabled = true;
+            let s1 = sess
+                .stream_module_graph_incremental(&prelude, &paths)
+                .expect("first incremental stream");
+            assert!(s1.modules_streamed >= 1 && s1.decls_verified > 100);
+            let first_consts = sess.last_module_consts.len();
 
-        // Second call on the same entry must skip 100% of already-verified modules in O(1).
-        let s2 = sess
-            .stream_module_graph_incremental(&prelude, &paths)
-            .expect("second incremental stream");
-        assert_eq!(s2.modules_streamed, s1.modules_streamed);
-        assert_eq!(s2.decls_verified, s1.decls_verified);
-        assert_eq!(sess.last_module_consts.len(), first_consts);
+            // Second call on the same entry must skip 100% of already-verified modules in O(1).
+            let s2 = sess
+                .stream_module_graph_incremental(&prelude, &paths)
+                .expect("second incremental stream");
+            assert_eq!(s2.modules_streamed, s1.modules_streamed);
+            assert_eq!(s2.decls_verified, s1.decls_verified);
+            assert_eq!(sess.last_module_consts.len(), first_consts);
+        });
     }
 
     #[test]

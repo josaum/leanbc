@@ -3,8 +3,8 @@ use crate::error::KernelError;
 use crate::level;
 use alloc::vec::Vec;
 use lbc_isa::{
-    Arena, ConstId, ConstantInfo, ConstructorVal, ExprId, ExprKind, GenSet, InductiveVal, LevelId,
-    RecursorVal,
+    Arena, ConstId, ConstantInfo, ConstructorVal, ExprId, ExprKind, GenMap, GenSet, InductiveVal,
+    LevelId, NameId, NameNode, RecursorVal,
 };
 use lbc_vm::{inst_expr_levels, instantiate_one};
 
@@ -381,6 +381,78 @@ pub fn verify_recursor<'a>(
     res
 }
 
+/// An inductive reserves its generated recursor name even when an export
+/// omits the recursor. Check either arrival order in incremental sessions.
+pub fn check_rec_slot(
+    arena: &Arena,
+    decls: &[ConstantInfo],
+    names: &GenMap<NameId, ConstId>,
+    decl: &ConstantInfo,
+) -> Result<(), KernelError> {
+    let name = decl.header().name;
+    let lookup = |name| names.get(name).and_then(|id| decls.get(id.0 as usize));
+    if !matches!(decl, ConstantInfo::Rec(_))
+        && let Some(&NameNode::Str { parent, s }) = arena.names.get(name.0 as usize)
+        && arena.get_str(s) == "rec"
+        && matches!(lookup(parent), Some(ConstantInfo::Induct(_)))
+    {
+        return Err(KernelError::DuplicateDeclaration(arena.format_name(name)));
+    }
+    if matches!(decl, ConstantInfo::Induct(_))
+        && let Some(s) = arena.lookup_str("rec")
+        && let Some(rec) = arena.lookup_name(NameNode::Str { parent: name, s })
+        && let Some(existing) = lookup(rec)
+        && !matches!(existing, ConstantInfo::Rec(_))
+    {
+        return Err(KernelError::DuplicateDeclaration(arena.format_name(rec)));
+    }
+    Ok(())
+}
+
+// Lean generates I.rec for each member of a mutual block. Recursors for
+// eliminated nested types are numbered under the *first* member, I.rec_1, ...
+// Compare Name components, since a single string may itself contain dots.
+fn valid_rec_name(arena: &Arena, name: NameId, owner: NameId, nested: u32) -> bool {
+    let Some(&NameNode::Str { parent, s }) = arena.names.get(name.0 as usize) else {
+        return false;
+    };
+    if parent != owner {
+        return false;
+    }
+    let suffix = arena.get_str(s);
+    if nested == 0 {
+        return suffix == "rec";
+    }
+    suffix.strip_prefix("rec_").is_some_and(|digits| {
+        !digits.starts_with('0')
+            && digits.bytes().all(|c| c.is_ascii_digit())
+            && digits.parse::<u32>().is_ok_and(|i| i <= nested)
+    })
+}
+
+#[test]
+fn generated_recursor_names_use_exact_components_and_nested_indices() {
+    let mut arena = Arena::new();
+    let owner = arena.mk_name_path("Ns.Struct");
+    let rec = arena.mk_name_str(owner, "rec");
+    assert!(valid_rec_name(&arena, rec, owner, 0));
+    let dotted = arena.mk_name_str(NameId(0), "Ns.Struct.rec");
+    assert!(!valid_rec_name(&arena, dotted, owner, 0));
+    for (suffix, valid) in [
+        ("rec_1", true),
+        ("rec_2", true),
+        ("rec_3", false),
+        ("rec_0", false),
+        ("rec_01", false),
+        ("rec_+1", false),
+        ("rec", false),
+        ("not_rec", false),
+    ] {
+        let name = arena.mk_name_str(owner, suffix);
+        assert_eq!(valid_rec_name(&arena, name, owner, 2), valid, "{suffix}");
+    }
+}
+
 fn verify_recursor_inner<'a>(
     tc: &mut TypeChecker<'a, '_>,
     rec: &'a RecursorVal,
@@ -446,17 +518,20 @@ fn verify_recursor_inner<'a>(
             reason: "recursor major premise does not refer to an InductiveVal",
         });
     };
-    if !rec.all.contains(&major_ind_id) {
-        let is_nested_aux = rec.all.iter().any(|&mid| {
-            matches!(tc.get_decl(mid), Some(ConstantInfo::Induct(mi)) if mi.num_nested > 0)
+    let valid_name = if rec.all.contains(&major_ind_id) {
+        major_ind.all == rec.all
+            && valid_rec_name(tc.arena, rec.header.name, major_ind.header.name, 0)
+    } else {
+        matches!(tc.get_decl(rec.all[0]), Some(ConstantInfo::Induct(main))
+            if main.num_nested > 0 && main.all == rec.all
+                && valid_rec_name(tc.arena, rec.header.name, main.header.name, main.num_nested))
+    };
+    if !valid_name {
+        tc.truncate_lctx(saved);
+        return Err(KernelError::InvalidRecursor {
+            name: tc.arena.format_name(rec.header.name),
+            reason: "recursor name or mutual group does not match its inductive",
         });
-        if !is_nested_aux {
-            tc.truncate_lctx(saved);
-            return Err(KernelError::InvalidRecursor {
-                name: tc.arena.format_name(rec.header.name),
-                reason: "recursor major inductive is not in `all`",
-            });
-        }
     }
     if major_args.len() != (major_ind.num_params + major_ind.num_indices) as usize {
         tc.truncate_lctx(saved);

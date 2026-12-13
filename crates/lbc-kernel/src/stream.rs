@@ -1,12 +1,12 @@
 use crate::adaptive::AdaptiveMetrics;
 use crate::analysis::StreamAnalysis;
 use crate::checker::{
-    KernelScratch, VerifyOptions, verify_all_topological, verify_decl_streaming,
+    KernelScratch, VerifyOptions, register_names, verify_all_topological, verify_decl_streaming,
 };
 use crate::error::KernelError;
 use alloc::vec::Vec;
 use lbc_isa::bytecode::CodeBuilder;
-use lbc_isa::{Arena, Bundle, ConstMetaTable, ConstantInfo, FormatError, NameId};
+use lbc_isa::{Arena, Bundle, ConstId, ConstMetaTable, ConstantInfo, FormatError, GenMap, NameId};
 use lbc_vm::{VmStats, WellKnown, WellKnownNames, recompile_trusted_bytecode};
 
 /// `#![no_std]` zero-trace, 100% in-memory streaming proofcheck + analysis session.
@@ -26,6 +26,7 @@ pub struct LbcStreamSession {
     pub analysis: StreamAnalysis,
     pub opts: VerifyOptions,
     pub verified_up_to: usize,
+    names: GenMap<NameId, ConstId>,
 }
 
 impl Default for LbcStreamSession {
@@ -51,6 +52,7 @@ impl LbcStreamSession {
             analysis: StreamAnalysis::new(),
             opts,
             verified_up_to: 0,
+            names: GenMap::placeholder(),
         }
     }
 
@@ -72,6 +74,7 @@ impl LbcStreamSession {
     pub fn flush_verify(&mut self) -> Result<usize, KernelError> {
         let start = self.verified_up_to;
         let end = self.decls.len();
+        register_names(&self.arena, &self.decls, start, &mut self.names)?;
         self.analysis.reserve_decls(end);
         for i in start..end {
             self.analysis
