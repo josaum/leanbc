@@ -1744,6 +1744,223 @@ impl NatFixture {
 }
 
 #[test]
+fn duplicate_names_fail_before_any_bundle_callbacks_and_across_flushes() {
+    let mut sess = LbcStreamSession::default();
+    let name = sess.arena.mk_name_path("P");
+    let zero = sess.arena.lvl_zero();
+    let ty = sess.arena.mk_sort(zero);
+    for i in 0..2 {
+        sess.push_decl(ConstantInfo::Axiom(AxiomVal {
+            header: ConstantHeader {
+                id: ConstId(i),
+                name,
+                level_params: vec![],
+                ty,
+            },
+            is_unsafe: false,
+        }));
+        if i == 0 {
+            assert_eq!(sess.flush_verify().unwrap(), 1);
+        }
+    }
+    assert!(matches!(
+        sess.flush_verify(),
+        Err(KernelError::DuplicateDeclaration(_))
+    ));
+    assert_eq!(sess.verified_up_to, 1);
+    let mut b = Bundle::new();
+    b.arena = sess.arena;
+    b.decls = sess.decls;
+    let mut callbacks = 0;
+    let result = LbcStreamSession::verify_lbc_slice_with_scratch_cb(
+        &b.encode(),
+        &mut lbc_kernel::KernelScratch::new(),
+        VerifyOptions::default(),
+        |_, _, _, _| callbacks += 1,
+    );
+    assert!(matches!(
+        result,
+        Err(StreamLbcError::Kernel(KernelError::DuplicateDeclaration(_)))
+    ));
+    assert_eq!(callbacks, 0);
+}
+
+#[test]
+fn an_omitted_recursor_does_not_free_its_name() {
+    let mut b = Bundle::new();
+    build_nat_mini_prelude(&mut b);
+    let (prop, _) = mk_prop_and_type(&mut b);
+    b.decls.push(ConstantInfo::Axiom(AxiomVal {
+        header: ConstantHeader {
+            id: ConstId(3),
+            name: b.arena.mk_name_path("Nat.rec"),
+            level_params: vec![],
+            ty: prop,
+        },
+        is_unsafe: false,
+    }));
+    assert!(matches!(
+        verify_bundle(&mut b, VerifyOptions::default()),
+        Err(KernelError::DuplicateDeclaration(_))
+    ));
+}
+
+#[test]
+fn prop_projection_skips_only_independent_data_fields() {
+    // Pack : Prop with fields (P : Prop) and either (h : Q) or (h : P).
+    // Reading h is legal only if its type can be computed without projecting P.
+    for dependent in [false, true] {
+        let mut b = Bundle::new();
+        let (prop, _) = mk_prop_and_type(&mut b);
+        let q = b.arena.mk_const(ConstId(0), &[]);
+        let pack = b.arena.mk_const(ConstId(1), &[]);
+        let p = b.arena.mk_name_path("P");
+        let h = b.arena.mk_name_path("h");
+        let dom = if dependent { b.arena.mk_bvar(0) } else { q };
+        let tail = b.arena.mk_pi(h, dom, pack, BinderInfo::Default);
+        let ctor = b.arena.mk_pi(p, prop, tail, BinderInfo::Default);
+        let mut header = |id, name, ty| ConstantHeader {
+            id: ConstId(id),
+            name: b.arena.mk_name_path(name),
+            level_params: vec![],
+            ty,
+        };
+        b.decls.push(ConstantInfo::Axiom(AxiomVal {
+            header: header(0, "Q", prop),
+            is_unsafe: false,
+        }));
+        b.decls.push(ConstantInfo::Induct(InductiveVal {
+            header: header(1, "Pack", prop),
+            num_params: 0,
+            num_indices: 0,
+            all: vec![ConstId(1)],
+            ctors: vec![ConstId(2)],
+            num_nested: 0,
+            is_rec: false,
+            is_unsafe: false,
+            is_reflexive: false,
+        }));
+        b.decls.push(ConstantInfo::Ctor(ConstructorVal {
+            header: header(2, "Pack.mk", ctor),
+            induct: ConstId(1),
+            cidx: 0,
+            num_params: 0,
+            num_fields: 2,
+            is_unsafe: false,
+        }));
+        verify_bundle(&mut b, VerifyOptions::default()).unwrap();
+        let (wk, meta) = lbc_vm::WellKnown::resolve_with_meta(&b.arena, &b.decls);
+        let mut fixture = NatFixture {
+            bundle: b,
+            wk,
+            meta,
+            scratch: lbc_kernel::KernelScratch::new(),
+        };
+        let mut tc = fixture.checker(100_000);
+        let x = tc.push_local(pack, None);
+        let data = tc.arena.mk_proj(ConstId(1), 0, x);
+        let proof = tc.arena.mk_proj(ConstId(1), 1, x);
+        assert!(matches!(
+            tc.infer_type_only(data),
+            Err(KernelError::PropEliminationForbidden { .. })
+        ));
+        if dependent {
+            assert!(matches!(
+                tc.infer_type(proof),
+                Err(KernelError::PropEliminationForbidden { .. })
+            ));
+        } else {
+            assert_eq!(tc.infer_type(proof), Ok(q));
+        }
+    }
+}
+
+#[test]
+fn deep_applications_preserve_checks_and_distinct_binders() {
+    let mut fixture = NatFixture::new();
+    let mut tc = fixture.checker(1_000_000);
+    let nat = tc.arena.mk_const(tc.wk.nat.unwrap(), &[]);
+    let x = tc.arena.mk_name_path("x");
+    let fun = tc.arena.mk_pi(x, nat, nat, BinderInfo::Default);
+    let f = tc.push_local(fun, None);
+    let a = tc.push_local(nat, None);
+    let alias = tc.push_local(nat, Some(a));
+    let b = tc.push_local(nat, None);
+    let (mut left, mut right, mut different, mut ill_typed) = (a, alias, b, nat);
+    for _ in 0..4096 {
+        left = tc.arena.mk_app(f, left);
+        right = tc.arena.mk_app(f, right);
+        different = tc.arena.mk_app(f, different);
+        ill_typed = tc.arena.mk_app(f, ill_typed);
+    }
+    assert_eq!(tc.infer_type(left), Ok(nat));
+    assert!(tc.is_def_eq(left, right).unwrap());
+    assert!(!tc.is_def_eq(left, different).unwrap());
+    let before = tc.lctx_len();
+    let bad = tc.arena.mk_lam(x, nat, ill_typed, BinderInfo::Default);
+    tc.infer_type_only(bad).unwrap();
+    assert!(matches!(
+        tc.infer_type(bad),
+        Err(KernelError::TypeMismatch { .. })
+    ));
+    assert_eq!(tc.lctx_len(), before);
+
+    let mut vars = [tc.arena.mk_bvar(0), tc.arena.mk_bvar(1)];
+    for term in &mut vars {
+        for _ in 0..2 {
+            *term = tc.arena.mk_lam(x, nat, *term, BinderInfo::Default);
+        }
+    }
+    assert!(!tc.is_def_eq(vars[0], vars[1]).unwrap());
+    assert_eq!(tc.lctx_len(), before);
+}
+
+#[test]
+fn shared_open_terms_are_typed_in_their_own_scope() {
+    let mut fixture = NatFixture::new();
+    let mut tc = fixture.checker(10_000);
+    let nat = tc.arena.mk_const(tc.wk.nat.unwrap(), &[]);
+    let zero = tc.arena.lvl_zero();
+    let prop = tc.arena.mk_sort(zero);
+    let x = tc.arena.mk_name_path("x");
+    let var = tc.arena.mk_bvar(0);
+    let nat_id = tc.arena.mk_lam(x, nat, var, BinderInfo::Default);
+    let prop_id = tc.arena.mk_lam(x, prop, var, BinderInfo::Default);
+    let nat_fn = tc.arena.mk_pi(x, nat, nat, BinderInfo::Default);
+    let prop_fn = tc.arena.mk_pi(x, prop, prop, BinderInfo::Default);
+    let tail = tc.arena.mk_pi(x, prop_fn, nat, BinderInfo::Default);
+    let ty = tc.arena.mk_pi(x, nat_fn, tail, BinderInfo::Default);
+    let f = tc.push_local(ty, None);
+    let partial = tc.arena.mk_app(f, nat_id);
+    let both = tc.arena.mk_app(partial, prop_id);
+    assert_eq!(tc.infer_type(both), Ok(nat));
+}
+
+#[test]
+fn comparing_long_tails_still_checks_every_prefix_argument() {
+    let mut fixture = NatFixture::new();
+    let mut tc = fixture.checker(1_000_000);
+    let nat = tc.arena.mk_const(tc.wk.nat.unwrap(), &[]);
+    let name = tc.arena.mk_name_path("x");
+    let unary = tc.arena.mk_pi(name, nat, nat, BinderInfo::Default);
+    let binary = tc.arena.mk_pi(name, nat, unary, BinderInfo::Default);
+    let f = tc.push_local(binary, None);
+    let x = tc.push_local(nat, None);
+    let alias = tc.push_local(nat, Some(x));
+    let y = tc.push_local(nat, None);
+    let fx = tc.arena.mk_app(f, x);
+    let fy = tc.arena.mk_app(f, y);
+    let (mut a, mut b, mut c) = (x, alias, alias);
+    for i in 0..2048 {
+        a = tc.arena.mk_app(fx, a);
+        b = tc.arena.mk_app(fx, b);
+        c = tc.arena.mk_app(if i == 1 { fy } else { fx }, c);
+    }
+    assert!(tc.is_def_eq(a, b).unwrap());
+    assert!(!tc.is_def_eq(a, c).unwrap());
+}
+
+#[test]
 fn nat_offsets_preserve_the_base_and_residual_successors() {
     let mut fixture = NatFixture::new();
     let mut tc = fixture.checker(1_000_000);

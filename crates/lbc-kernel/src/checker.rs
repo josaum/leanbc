@@ -1,5 +1,5 @@
 use crate::adaptive::{AdaptiveCtrl, AdaptiveMetrics};
-use crate::error::KernelError;
+use crate::error::{KernelError, diagnostic_name};
 use crate::inductive::{self, unwind_app};
 use crate::level;
 use alloc::string::String;
@@ -11,7 +11,8 @@ use lbc_isa::{
 };
 use lbc_vm::{
     KRuleHook, Vm, VmCaches, VmConfig, VmError, VmStats, WellKnown, abstract_fvars,
-    inst_expr_levels, instantiate_one, recompile_trusted_bytecode, replace_fvar,
+    inst_expr_levels, instantiate_bvars_rev, instantiate_one, recompile_trusted_bytecode,
+    replace_fvar,
 };
 
 #[derive(Copy, Clone, Debug)]
@@ -44,6 +45,16 @@ struct LocalDecl {
     val: Option<ExprId>,
 }
 
+enum EqualityStep {
+    Done(bool),
+    CompareArgs {
+        left: ExprId,
+        right: ExprId,
+        a: ExprId,
+        b: ExprId,
+    },
+}
+
 /// Long-lived, zero-reallocation kernel scratch state reused across an entire stream of
 /// declarations. Clearing ephemeral caches between declarations takes ~3 ns (O(1) generation bump)
 /// while keeping crystallized `perm_whnf` warm until `AdaptiveCtrl` melts it.
@@ -51,6 +62,7 @@ struct LocalDecl {
 pub struct KernelScratch {
     lctx: Vec<LocalDecl>,
     next_fvar: u32,
+    eq_locals: GenMap<(ExprId, u32), u32>,
     infer_cache: GenMap<ExprId, ExprId>,
     /// Separate `infer_only = true` cache (mirrors Lean 4 `m_infer_type_cache[1]`).
     /// Never leaks into `infer_cache` so unchecked inference cannot bypass full checking.
@@ -75,6 +87,7 @@ impl KernelScratch {
         Self {
             lctx: Vec::with_capacity(64),
             next_fvar: 1,
+            eq_locals: GenMap::placeholder(),
             infer_cache: GenMap::with_capacity(1024),
             infer_only_cache: GenMap::with_capacity(1024),
             defeq_cache: GenMap::with_capacity(1024),
@@ -86,12 +99,49 @@ impl KernelScratch {
         }
     }
 
-    /// O(1) logical reset of ephemeral per-declaration state (zero deallocations, zero writes),
-    /// keeping crystallized `perm_whnf` and `CoUnfoldTable` alive across declarations.
+    /// Find unseen prerequisites before type checking an arbitrary-order declaration.
+    /// States are 0 (unseen), 1 (visiting) and 2 (verified). This is only a scheduling
+    /// hint. The kernel still checks visibility, including back edges and self references.
+    pub fn collect_pending_refs(
+        &mut self,
+        arena: &Arena,
+        decl: &ConstantInfo,
+        state: &[u8],
+        pending: &mut Vec<usize>,
+    ) {
+        pending.clear();
+        if decl.is_unsafe() {
+            return;
+        }
+        self.wf_stack.clear();
+        match decl {
+            ConstantInfo::Def(v) => self.wf_stack.push(v.value),
+            ConstantInfo::Thm(v) => self.wf_stack.push(v.value),
+            ConstantInfo::Opaque(v) => self.wf_stack.push(v.value),
+            ConstantInfo::Axiom(_) | ConstantInfo::Quot(_) => {}
+            // Mutual inductives and recursors have their own visibility rules.
+            ConstantInfo::Induct(_) | ConstantInfo::Ctor(_) | ConstantInfo::Rec(_) => return,
+        }
+        self.wf_stack.push(decl.header().ty);
+        self.wf_seen.clear();
+        crate::analysis::visit_constants(arena, &mut self.wf_stack, &mut self.wf_seen, |id| {
+            let idx = id.0 as usize;
+            if state.get(idx) == Some(&0) {
+                pending.push(idx);
+            }
+        });
+        // One constant may appear with many different universe arguments.
+        pending.sort_unstable();
+        pending.dedup();
+    }
+
+    /// Reset ephemeral state and release the bounded arithmetic window.
+    /// Keep `perm_whnf` and `CoUnfoldTable` alive across declarations.
     #[inline(always)]
     pub fn reset_for_decl(&mut self) {
         self.lctx.clear();
         self.next_fvar = 1;
+        self.eq_locals.clear();
         self.infer_cache.clear();
         self.infer_only_cache.clear();
         self.defeq_cache.clear();
@@ -135,6 +185,7 @@ const MAX_ETA_DEPTH: u16 = 16;
 /// Zero-clone, zero-allocation adapter hooking `TypeChecker` directly into `lbc-vm`'s K-rule
 /// and structure-eta callbacks using `GenMap::placeholder()` swaps.
 struct KernelKHook<'b, 'a> {
+    current_const_id: ConstId,
     decls: &'a [ConstantInfo],
     meta: &'a ConstMetaTable,
     code: &'a [u32],
@@ -145,6 +196,7 @@ struct KernelKHook<'b, 'a> {
     infer_only_cache: &'b mut GenMap<ExprId, ExprId>,
     defeq_cache: &'b mut GenMap<(ExprId, ExprId), u8>,
     adaptive: &'b mut AdaptiveCtrl,
+    vm_stats: &'b mut VmStats,
     visible_limit: usize,
     verified_bitmap: Option<&'a [u64]>,
     allow_forward_unsafe: bool,
@@ -193,13 +245,14 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
         let mut temp = KernelScratch {
             lctx: core::mem::take(self.lctx),
             next_fvar: *self.next_fvar,
+            eq_locals: GenMap::placeholder(),
             infer_cache: core::mem::replace(self.infer_cache, GenMap::placeholder()),
             infer_only_cache: core::mem::replace(self.infer_only_cache, GenMap::placeholder()),
             defeq_cache: core::mem::replace(self.defeq_cache, GenMap::placeholder()),
             wf_seen: GenSet::with_capacity(0),
             wf_stack: Vec::new(),
             vm_caches: core::mem::replace(caches, VmCaches::placeholder()),
-            vm_stats: VmStats::default(),
+            vm_stats: *self.vm_stats,
             adaptive: core::mem::take(self.adaptive),
         };
 
@@ -211,7 +264,7 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
                 code: self.code,
                 wk: self.wk,
                 scratch: &mut temp,
-                current_const_id: ConstId(0),
+                current_const_id: self.current_const_id,
                 current_is_safe: false,
                 allow_forward_unsafe: self.allow_forward_unsafe,
                 visible_limit: self.visible_limit,
@@ -234,6 +287,7 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
         *self.defeq_cache = temp.defeq_cache;
         *caches = temp.vm_caches;
         *self.adaptive = temp.adaptive;
+        *self.vm_stats = temp.vm_stats;
         Ok(result)
     }
 
@@ -259,13 +313,14 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
         let mut temp = KernelScratch {
             lctx: core::mem::take(self.lctx),
             next_fvar: *self.next_fvar,
+            eq_locals: GenMap::placeholder(),
             infer_cache: core::mem::replace(self.infer_cache, GenMap::placeholder()),
             infer_only_cache: core::mem::replace(self.infer_only_cache, GenMap::placeholder()),
             defeq_cache: core::mem::replace(self.defeq_cache, GenMap::placeholder()),
             wf_seen: GenSet::with_capacity(0),
             wf_stack: Vec::new(),
             vm_caches: core::mem::replace(caches, VmCaches::placeholder()),
-            vm_stats: VmStats::default(),
+            vm_stats: *self.vm_stats,
             adaptive: core::mem::take(self.adaptive),
         };
 
@@ -277,7 +332,7 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
                 code: self.code,
                 wk: self.wk,
                 scratch: &mut temp,
-                current_const_id: ConstId(0),
+                current_const_id: self.current_const_id,
                 current_is_safe: false,
                 allow_forward_unsafe: self.allow_forward_unsafe,
                 visible_limit: self.visible_limit,
@@ -300,6 +355,7 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
         *self.defeq_cache = temp.defeq_cache;
         *caches = temp.vm_caches;
         *self.adaptive = temp.adaptive;
+        *self.vm_stats = temp.vm_stats;
         Ok(result)
     }
 }
@@ -371,7 +427,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
 
     #[cold]
     fn current_name(&self) -> String {
-        self.arena.format_name(self.current_name_id)
+        diagnostic_name(self.arena, self.current_name_id)
     }
 
     fn check_k_inner(
@@ -462,6 +518,17 @@ impl<'a, 's> TypeChecker<'a, 's> {
         self.decls.get(id.0 as usize)
     }
 
+    #[inline]
+    fn levels_equiv(&mut self, u: LevelId, v: LevelId) -> bool {
+        if u == v {
+            return true;
+        }
+        let params = self
+            .get_decl(self.current_const_id)
+            .map_or(&[][..], |ci| ci.header().level_params.as_slice());
+        level::is_equiv_in(self.arena, u, v, params)
+    }
+
     #[inline(always)]
     pub fn lctx_len(&self) -> usize {
         self.scratch.lctx.len()
@@ -486,6 +553,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
     }
 
     fn run_vm_whnf(&mut self, expr: ExprId, unfold_defs: bool) -> Result<ExprId, KernelError> {
+        self.scratch.vm_stats.whnf_calls += 1;
         // 1-cycle zero-divisor leaf check: skip GenMap hashing & Vm construction entirely!
         let node = self.arena.expr_node(expr);
         if node.is_whnf_leaf() {
@@ -501,31 +569,12 @@ impl<'a, 's> TypeChecker<'a, 's> {
             return Ok(expr);
         }
 
-        if unfold_defs {
-            if !expr.is_scratch() {
-                let (hit, probes) = self.scratch.vm_caches.perm_whnf.get_instrumented(expr);
-                self.scratch.vm_caches.win_lookups += 1;
-                self.scratch.vm_caches.win_probes += probes as u64;
-                if let Some(cached) = hit {
-                    self.scratch.vm_caches.win_perm_hits += 1;
-                    return Ok(cached);
-                }
-            }
-            let (hit, probes) = self.scratch.vm_caches.whnf.get_instrumented(expr);
-            self.scratch.vm_caches.win_lookups += 1;
-            self.scratch.vm_caches.win_probes += probes as u64;
-            if let Some(cached) = hit {
-                self.scratch.vm_caches.win_scratch_hits += 1;
-                return Ok(cached);
-            }
-        } else {
-            let (hit, probes) = self.scratch.vm_caches.whnf_core.get_instrumented(expr);
-            self.scratch.vm_caches.win_lookups += 1;
-            self.scratch.vm_caches.win_probes += probes as u64;
-            if let Some(cached) = hit {
-                self.scratch.vm_caches.win_scratch_hits += 1;
-                return Ok(cached);
-            }
+        if let Some(hit) = self
+            .scratch
+            .vm_caches
+            .probe_whnf_cache(self.arena, expr, unfold_defs)
+        {
+            return Ok(hit);
         }
 
         let orig = expr;
@@ -540,6 +589,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
         );
         let result = loop {
             let mut khook = KernelKHook {
+                current_const_id: self.current_const_id,
                 decls: self.decls,
                 meta: self.meta,
                 code: self.code,
@@ -550,6 +600,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 infer_only_cache: &mut self.scratch.infer_only_cache,
                 defeq_cache: &mut self.scratch.defeq_cache,
                 adaptive: &mut self.scratch.adaptive,
+                vm_stats: &mut self.scratch.vm_stats,
                 visible_limit: self.visible_limit,
                 verified_bitmap: self.verified_bitmap,
                 allow_forward_unsafe: self.allow_forward_unsafe,
@@ -559,7 +610,9 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 depth: self.depth + 1,
                 eta_depth: self.eta_depth,
             };
-            let next = if unfold_defs {
+            let next = if cur == orig {
+                vm.whnf_after_miss(self.arena, cur, unfold_defs, &mut khook)
+            } else if unfold_defs {
                 vm.whnf_with_k(self.arena, cur, &mut khook)
             } else {
                 vm.whnf_core_with_k(self.arena, cur, &mut khook)
@@ -601,27 +654,25 @@ impl<'a, 's> TypeChecker<'a, 's> {
         let s = vm.stats;
         let _ = vm;
         self.add_vm_stats(s);
-        if let Ok(res) = result {
-            if unfold_defs {
-                if !orig.is_scratch()
-                    && !res.is_scratch()
-                    && !node.has_fvar()
-                    && !node.has_loose_bvars()
-                {
-                    self.scratch.vm_caches.perm_whnf.insert(orig, res);
-                } else {
-                    self.scratch.vm_caches.whnf.insert(orig, res);
-                }
-            } else {
-                self.scratch.vm_caches.whnf_core.insert(orig, res);
-            }
+        // The VM has already cached the initial result. Only a local let
+        // expansion can change it.
+        if cur != orig
+            && let Ok(res) = result
+        {
+            self.scratch
+                .vm_caches
+                .store_whnf_cache(self.arena, orig, res, unfold_defs);
         }
         result
     }
 
     #[inline(always)]
     fn add_vm_stats(&mut self, s: VmStats) {
+        self.scratch.vm_stats.whnf_calls += s.whnf_calls;
+        self.scratch.vm_stats.rewrite_hits += s.rewrite_hits;
         self.scratch.vm_stats.bytecode_steps += s.bytecode_steps;
+        self.scratch.vm_stats.lazy_steps += s.lazy_steps;
+        self.scratch.vm_stats.lazy_fallback_steps += s.lazy_fallback_steps;
         self.scratch.vm_stats.bytecode_calls += s.bytecode_calls;
         self.scratch.vm_stats.nat_fast_ops += s.nat_fast_ops;
         self.scratch.vm_stats.rec_reductions += s.rec_reductions;
@@ -665,57 +716,249 @@ impl<'a, 's> TypeChecker<'a, 's> {
     // =========================================================================
 
     pub fn infer_type(&mut self, expr: ExprId) -> Result<ExprId, KernelError> {
-        if let Some(ty) = self.scratch.infer_cache.get(expr) {
-            return Ok(ty);
-        }
-        if self.depth > 512 {
-            return Err(KernelError::RecursionLimit("infer_type"));
-        }
-        self.depth += 1;
-        let ty = self.infer_type_uncached(expr, false);
-        self.depth -= 1;
-        let ty = ty?;
-        self.scratch.infer_cache.insert(expr, ty);
-        Ok(ty)
+        self.infer_with_mode(expr, false)
     }
 
-    /// Fast unchecked type inference (`infer_only = true`, mirroring Lean 4's
-    /// `type_checker::infer_type_core(e, true)`). Used strictly for internal kernel queries
-    /// (`is_prop`, proof-irrel, K-reduction, structure-eta, unit-like) on subterms so
-    /// `is_def_eq -> is_prop -> infer_type` never re-checks application arguments or recurses
-    /// back into `is_def_eq`. Results are isolated in `infer_only_cache`.
+    /// Internal queries may skip argument checks. Results must never satisfy a
+    /// subsequent request for full checking.
     pub fn infer_type_only(&mut self, expr: ExprId) -> Result<ExprId, KernelError> {
-        if let Some(ty) = self.scratch.infer_cache.get(expr) {
-            return Ok(ty);
+        self.infer_with_mode(expr, true)
+    }
+
+    fn cached_type(&self, expr: ExprId, infer_only: bool) -> Option<ExprId> {
+        self.scratch.infer_cache.get(expr).or_else(|| {
+            if infer_only {
+                self.scratch.infer_only_cache.get(expr)
+            } else {
+                None
+            }
+        })
+    }
+
+    fn cache_type(&mut self, expr: ExprId, ty: ExprId, infer_only: bool) {
+        if infer_only {
+            self.scratch.infer_only_cache.insert(expr, ty);
+        } else {
+            self.scratch.infer_cache.insert(expr, ty);
         }
-        if let Some(ty) = self.scratch.infer_only_cache.get(expr) {
+    }
+
+    fn infer_with_mode(&mut self, expr: ExprId, infer_only: bool) -> Result<ExprId, KernelError> {
+        if let Some(ty) = self.cached_type(expr, infer_only) {
             return Ok(ty);
         }
         if self.depth > 512 {
-            return Err(KernelError::RecursionLimit("infer_type_only"));
+            return Err(KernelError::RecursionLimit(if infer_only {
+                "infer_type_only"
+            } else {
+                "infer_type"
+            }));
         }
+        let saved = self.lctx_len();
         self.depth += 1;
-        let ty = self.infer_type_uncached(expr, true);
+        let result = self.infer_type_uncached(expr, infer_only);
         self.depth -= 1;
-        let ty = ty?;
-        self.scratch.infer_only_cache.insert(expr, ty);
+        self.truncate_lctx(saved);
+        let ty = result?;
+        self.cache_type(expr, ty, infer_only);
         Ok(ty)
     }
 
-    #[inline]
-    fn infer_with_mode(&mut self, expr: ExprId, infer_only: bool) -> Result<ExprId, KernelError> {
-        if infer_only {
-            self.infer_type_only(expr)
-        } else {
-            self.infer_type(expr)
-        }
-    }
-
+    /// Traverse applications and binder bodies on an explicit stack. Keep
+    /// bound variables in the input DAG until an operation needs an open term.
+    /// Rebuilding every subtree for every binder is quadratic on long lets.
     fn infer_type_uncached(
         &mut self,
         expr: ExprId,
         infer_only: bool,
     ) -> Result<ExprId, KernelError> {
+        enum Frame {
+            Function(ExprId),
+            Argument {
+                arg: ExprId,
+                dom: ExprId,
+                body: ExprId,
+            },
+            Lam {
+                name: NameId,
+                info: BinderInfo,
+                dom: ExprId,
+                id: u32,
+            },
+            Pi(LevelId),
+            Let {
+                id: u32,
+                val: ExprId,
+            },
+        }
+
+        let mut stack = Vec::new();
+        let mut locals: Vec<ExprId> = Vec::new();
+        // Open subterms may be shared across different binders. A fresh
+        // innermost fvar uniquely identifies the full path in this traversal.
+        let mut open_types = GenMap::<(ExprId, u32), ExprId>::placeholder();
+        let mut cur = expr;
+        'visit: loop {
+            let cached = if stack.is_empty() {
+                None
+            } else if let Some(local) = locals
+                .last()
+                .filter(|_| self.arena.expr_node(cur).has_loose_bvars())
+            {
+                open_types.get((cur, local.0))
+            } else {
+                self.cached_type(cur, infer_only)
+            };
+            let mut ty = if let Some(ty) = cached {
+                ty
+            } else {
+                match self.arena.expr_kind(cur) {
+                    ExprKind::App { fn_expr, arg } => {
+                        stack.push((cur, Frame::Function(arg)));
+                        cur = fn_expr;
+                        continue;
+                    }
+                    ExprKind::Lam {
+                        binder_name,
+                        binder_info,
+                        binder_type,
+                        body,
+                    } => {
+                        let dom = instantiate_bvars_rev(self.arena, binder_type, &locals);
+                        if !infer_only {
+                            self.ensure_sort_type(dom)?;
+                        }
+                        let id = self.scratch.next_fvar;
+                        locals.push(self.push_local(dom, None));
+                        stack.push((
+                            cur,
+                            Frame::Lam {
+                                name: binder_name,
+                                info: binder_info,
+                                dom,
+                                id,
+                            },
+                        ));
+                        cur = body;
+                        continue;
+                    }
+                    ExprKind::Pi {
+                        binder_type, body, ..
+                    } => {
+                        let dom = instantiate_bvars_rev(self.arena, binder_type, &locals);
+                        let dom_ty = self.infer_with_mode(dom, infer_only)?;
+                        let u = self.ensure_sort(dom_ty)?;
+                        locals.push(self.push_local(dom, None));
+                        stack.push((cur, Frame::Pi(u)));
+                        cur = body;
+                        continue;
+                    }
+                    ExprKind::Let { ty, val, body, .. } => {
+                        let dom = instantiate_bvars_rev(self.arena, ty, &locals);
+                        let val = instantiate_bvars_rev(self.arena, val, &locals);
+                        if !infer_only {
+                            self.ensure_sort_type(dom)?;
+                            let val_ty = self.infer_type(val)?;
+                            self.check_type_eq(dom, val_ty)?;
+                        }
+                        let id = self.scratch.next_fvar;
+                        locals.push(self.push_local(dom, Some(val)));
+                        stack.push((cur, Frame::Let { id, val }));
+                        cur = body;
+                        continue;
+                    }
+                    _ => {
+                        let opened = instantiate_bvars_rev(self.arena, cur, &locals);
+                        self.infer_atom(opened, infer_only)?
+                    }
+                }
+            };
+            loop {
+                let Some((parent, frame)) = stack.pop() else {
+                    return Ok(ty);
+                };
+                if let Some(local) = locals
+                    .last()
+                    .filter(|_| self.arena.expr_node(cur).has_loose_bvars())
+                {
+                    open_types.insert((cur, local.0), ty);
+                } else {
+                    self.cache_type(cur, ty, infer_only);
+                }
+                cur = parent;
+                match frame {
+                    Frame::Function(arg) => {
+                        let w = self.whnf(ty)?;
+                        let ExprKind::Pi {
+                            binder_type: dom,
+                            body,
+                            ..
+                        } = self.arena.expr_kind(w)
+                        else {
+                            return Err(KernelError::ExpectedPi {
+                                const_name: self.current_name(),
+                                got: w,
+                            });
+                        };
+                        if !infer_only {
+                            stack.push((cur, Frame::Argument { arg, dom, body }));
+                            cur = arg;
+                            continue 'visit;
+                        }
+                        ty = self.apply_result_type(body, arg, &locals);
+                    }
+                    Frame::Argument { arg, dom, body } => {
+                        self.check_type_eq(dom, ty)?;
+                        ty = self.apply_result_type(body, arg, &locals);
+                    }
+                    Frame::Lam {
+                        name,
+                        info,
+                        dom,
+                        id,
+                    } => {
+                        locals.pop();
+                        self.scratch.lctx.pop();
+                        let body = abstract_fvars(self.arena, ty, &[id]);
+                        ty = self.arena.mk_pi(name, dom, body, info);
+                    }
+                    Frame::Pi(u) => {
+                        let v = self.ensure_sort(ty)?;
+                        locals.pop();
+                        self.scratch.lctx.pop();
+                        let level = self.arena.lvl_imax(u, v);
+                        ty = self.arena.mk_sort(level);
+                    }
+                    Frame::Let { id, val } => {
+                        locals.pop();
+                        self.scratch.lctx.pop();
+                        ty = replace_fvar(self.arena, ty, id, val);
+                    }
+                }
+            }
+        }
+    }
+
+    fn check_type_eq(&mut self, expected: ExprId, actual: ExprId) -> Result<(), KernelError> {
+        if !self.is_def_eq(actual, expected)? {
+            return Err(KernelError::TypeMismatch {
+                const_name: self.current_name(),
+                expected,
+                actual,
+            });
+        }
+        Ok(())
+    }
+
+    fn apply_result_type(&mut self, body: ExprId, arg: ExprId, locals: &[ExprId]) -> ExprId {
+        if !self.arena.expr_node(body).has_loose_bvars() {
+            return body;
+        }
+        let arg = instantiate_bvars_rev(self.arena, arg, locals);
+        instantiate_one(self.arena, body, arg)
+    }
+
+    fn infer_atom(&mut self, expr: ExprId, infer_only: bool) -> Result<ExprId, KernelError> {
         match self.arena.expr_kind(expr) {
             ExprKind::BVar(idx) => Err(KernelError::UnexpectedBVar(idx)),
             ExprKind::FVar(id) => self
@@ -764,133 +1007,10 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 }
             }
 
-            ExprKind::App { fn_expr, arg } => {
-                if infer_only {
-                    let (head, args) = unwind_app(self.arena, expr);
-                    let mut cur_ty = self.infer_type_only(head)?;
-                    for &a in &args {
-                        let w = self.whnf(cur_ty)?;
-                        match self.arena.expr_kind(w) {
-                            ExprKind::Pi { body, .. } => {
-                                cur_ty = instantiate_one(self.arena, body, a);
-                            }
-                            _ => {
-                                return Err(KernelError::ExpectedPi {
-                                    const_name: self.current_name(),
-                                    got: w,
-                                });
-                            }
-                        }
-                    }
-                    return Ok(cur_ty);
-                }
-                let fn_ty = self.infer_type(fn_expr)?;
-                let fn_ty_whnf = self.whnf(fn_ty)?;
-                let (dom, body) = match self.arena.expr_kind(fn_ty_whnf) {
-                    ExprKind::Pi {
-                        binder_type, body, ..
-                    } => (binder_type, body),
-                    _ => {
-                        return Err(KernelError::ExpectedPi {
-                            const_name: self.current_name(),
-                            got: fn_ty_whnf,
-                        });
-                    }
-                };
-                let arg_ty = self.infer_type(arg)?;
-                if !self.is_def_eq(arg_ty, dom)? {
-                    return Err(KernelError::TypeMismatch {
-                        const_name: self.current_name(),
-                        expected: dom,
-                        actual: arg_ty,
-                    });
-                }
-                Ok(instantiate_one(self.arena, body, arg))
-            }
-
-            ExprKind::Lam { .. } => {
-                let saved = self.lctx_len();
-                let mut binders: Vec<(NameId, ExprId, BinderInfo, u32)> = Vec::new();
-                let mut cur = expr;
-                while let ExprKind::Lam {
-                    binder_name,
-                    binder_type,
-                    body,
-                    binder_info,
-                } = self.arena.expr_kind(cur)
-                {
-                    if !infer_only {
-                        let dom_ty = self.infer_type(binder_type)?;
-                        self.ensure_sort(dom_ty)?;
-                    }
-                    let fv = self.push_local(binder_type, None);
-                    let fv_id = match self.arena.expr_kind(fv) {
-                        ExprKind::FVar(i) => i,
-                        _ => unreachable!(),
-                    };
-                    binders.push((binder_name, binder_type, binder_info, fv_id));
-                    cur = instantiate_one(self.arena, body, fv);
-                }
-                let body_ty = self.infer_with_mode(cur, infer_only)?;
-                self.truncate_lctx(saved);
-
-                let fvar_ids: Vec<u32> = binders.iter().map(|b| b.3).collect();
-                let mut res = abstract_fvars(self.arena, body_ty, &fvar_ids);
-                for i in (0..binders.len()).rev() {
-                    let (bname, bty, bi, _) = binders[i];
-                    let dom_abs = abstract_fvars(self.arena, bty, &fvar_ids[..i]);
-                    res = self.arena.mk_pi(bname, dom_abs, res, bi);
-                }
-                Ok(res)
-            }
-
-            ExprKind::Pi { .. } => {
-                let saved = self.lctx_len();
-                let mut dom_levels = Vec::new();
-                let mut cur = expr;
-                while let ExprKind::Pi {
-                    binder_type, body, ..
-                } = self.arena.expr_kind(cur)
-                {
-                    let dom_ty = self.infer_with_mode(binder_type, infer_only)?;
-                    let u = self.ensure_sort(dom_ty)?;
-                    dom_levels.push(u);
-                    let fv = self.push_local(binder_type, None);
-                    cur = instantiate_one(self.arena, body, fv);
-                }
-                let body_ty = self.infer_with_mode(cur, infer_only)?;
-                let mut acc = self.ensure_sort(body_ty)?;
-                self.truncate_lctx(saved);
-                for u in dom_levels.into_iter().rev() {
-                    acc = self.arena.lvl_imax(u, acc);
-                }
-                Ok(self.arena.mk_sort(acc))
-            }
-
-            ExprKind::Let { ty, val, body, .. } => {
-                if !infer_only {
-                    let ty_sort = self.infer_type(ty)?;
-                    self.ensure_sort(ty_sort)?;
-                    let val_ty = self.infer_type(val)?;
-                    if !self.is_def_eq(val_ty, ty)? {
-                        return Err(KernelError::TypeMismatch {
-                            const_name: self.current_name(),
-                            expected: ty,
-                            actual: val_ty,
-                        });
-                    }
-                }
-                let saved = self.lctx_len();
-                let fv = self.push_local(ty, Some(val));
-                let fv_id = match self.arena.expr_kind(fv) {
-                    ExprKind::FVar(i) => i,
-                    _ => unreachable!(),
-                };
-                let opened = instantiate_one(self.arena, body, fv);
-                let body_ty = self.infer_with_mode(opened, infer_only)?;
-                self.truncate_lctx(saved);
-                Ok(replace_fvar(self.arena, body_ty, fv_id, val))
-            }
+            ExprKind::App { .. }
+            | ExprKind::Lam { .. }
+            | ExprKind::Pi { .. }
+            | ExprKind::Let { .. } => unreachable!("handled by the inference stack"),
 
             ExprKind::LitNatSmall(_) | ExprKind::LitNatBig(_) => {
                 let nat_id = self.wk.nat.ok_or(KernelError::MissingWellKnown("Nat"))?;
@@ -1000,7 +1120,13 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 ExprKind::Pi {
                     binder_type, body, ..
                 } => {
-                    if struct_is_prop && !infer_only {
+                    // With earlier binders already instantiated, a closed tail
+                    // does not use this field. Lean skips it without projecting.
+                    if !self.arena.expr_node(body).has_loose_bvars() {
+                        cty = body;
+                        continue;
+                    }
+                    if struct_is_prop {
                         let f_sort_ty = self.infer_type_only(binder_type)?;
                         let f_sort = self.ensure_sort(f_sort_ty)?;
                         if !level::is_zero(self.arena, f_sort) {
@@ -1033,7 +1159,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 });
             }
         };
-        if struct_is_prop && !infer_only {
+        if struct_is_prop {
             let f_sort_ty = self.infer_type_only(field_ty)?;
             let f_sort = self.ensure_sort(f_sort_ty)?;
             if !level::is_zero(self.arena, f_sort) {
@@ -1061,26 +1187,54 @@ impl<'a, 's> TypeChecker<'a, 's> {
         if t == s {
             return Ok(true);
         }
-        let key = if t.0 <= s.0 { (t, s) } else { (s, t) };
-        if let Some(cached) = self.scratch.defeq_cache.get(key) {
-            return Ok(cached != 0);
-        }
         if self.depth > 512 {
             return Err(KernelError::RecursionLimit("is_def_eq"));
         }
         self.depth += 1;
-        let res = self.is_def_eq_core(t, s);
+        let result = self.compare_apps(t, s);
         self.depth -= 1;
-        let res = res?;
-        self.scratch.defeq_cache.insert(key, res as u8);
-        Ok(res)
+        result
     }
 
-    fn is_def_eq_core(&mut self, t0: ExprId, s0: ExprId) -> Result<bool, KernelError> {
+    // Constructor tails and unary applications may nest arbitrarily deeply.
+    // Keep their continuations here so each argument still gets its own
+    // proof-irrelevance and cache checks.
+    fn compare_apps(&mut self, mut t: ExprId, mut s: ExprId) -> Result<bool, KernelError> {
+        let mut pending = Vec::new();
+        let mut equal = loop {
+            let key = if t.0 <= s.0 { (t, s) } else { (s, t) };
+            if let Some(cached) = self.scratch.defeq_cache.get(key) {
+                break cached != 0;
+            }
+            match self.is_def_eq_core(t, s)? {
+                EqualityStep::Done(ok) => {
+                    self.scratch.defeq_cache.insert(key, ok as u8);
+                    break ok;
+                }
+                EqualityStep::CompareArgs { left, right, a, b } => {
+                    self.charge_comparison_step()?;
+                    pending.push((key, left, right));
+                    t = a;
+                    s = b;
+                }
+            }
+        };
+        for (key, left, right) in pending.into_iter().rev() {
+            // Failing congruence alone does not rule out structure eta or unit.
+            equal = equal
+                || self.try_struct_eta(left, right)?
+                || self.try_struct_eta(right, left)?
+                || self.try_unit_like(left, right)?;
+            self.scratch.defeq_cache.insert(key, equal as u8);
+        }
+        Ok(equal)
+    }
+
+    fn is_def_eq_core(&mut self, t0: ExprId, s0: ExprId) -> Result<EqualityStep, KernelError> {
         let mut t = self.whnf_core(t0)?;
         let mut s = self.whnf_core(s0)?;
         if t == s {
-            return Ok(true);
+            return Ok(EqualityStep::Done(true));
         }
 
         let can_be_prop = !matches!(
@@ -1094,12 +1248,16 @@ impl<'a, 's> TypeChecker<'a, 's> {
         if can_be_prop && self.is_prop(t)? {
             let ty_t = self.infer_type_only(t)?;
             let ty_s = self.infer_type_only(s)?;
-            return self.is_def_eq(ty_t, ty_s);
+            return self.is_def_eq(ty_t, ty_s).map(EqualityStep::Done);
         }
 
         let mut pending_couple: Option<(ConstId, ConstId)> = None;
         let mut unfolded_t_const: Option<ConstId> = None;
         let mut unfolded_s_const: Option<ConstId> = None;
+        // A wrapper on one side can hide a call that the other side
+        // unfolds first. Retain a bounded prefix of the delta path so
+        // congruence can still prove equality at that earlier call.
+        let mut unfolded = Vec::new();
 
         loop {
             if t == s {
@@ -1108,10 +1266,10 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     && ut == c1 && us == c2 {
                         self.scratch.adaptive.co_unfold.record(c1, c2);
                     }
-                return Ok(true);
+                return Ok(EqualityStep::Done(true));
             }
             if self.try_string_lit_expansion(t, s)? {
-                return Ok(true);
+                return Ok(EqualityStep::Done(true));
             }
 
             let dt = self.delta_priority(t);
@@ -1124,21 +1282,26 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     if let Some(a) = self.nat_succ_arg(t)
                         && let Some(b) = self.nat_succ_arg(s)
                     {
-                        self.charge_nat_step()?;
+                        self.charge_comparison_step()?;
                         t = self.whnf_core(a)?;
                         s = self.whnf_core(b)?;
+                        unfolded.clear();
                         pending_couple = None;
                         unfolded_t_const = None;
                         unfolded_s_const = None;
                         continue;
                     }
-                    if self.try_same_head_args(t, s)? {
+                    let step = self.compare_same_head(t, s)?;
+                    if matches!(step, EqualityStep::CompareArgs { .. }) {
+                        return Ok(step);
+                    }
+                    if matches!(step, EqualityStep::Done(true)) {
                         if let (Some((c1, c2)), Some(ut), Some(us)) =
                             (pending_couple, unfolded_t_const, unfolded_s_const)
                             && ut == c1 && us == c2 {
                                 self.scratch.adaptive.co_unfold.record(c1, c2);
                             }
-                        return Ok(true);
+                        return Ok(EqualityStep::Done(true));
                     }
                     break;
                 }
@@ -1157,6 +1320,28 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     s = self.whnf_core(s)?;
                 }
                 (Some((pt, cid_t)), Some((ps, cid_s))) => {
+                    if let (Some(a), Some(b)) = (cid_t, cid_s)
+                        && a != b
+                    {
+                        for &(id, call, left) in &unfolded {
+                            if ((left && id == b) || (!left && id == a))
+                                && self.try_same_head_args(call, if left { s } else { t })?
+                            {
+                                return Ok(EqualityStep::Done(true));
+                            }
+                        }
+                        const HISTORY: usize = 8;
+                        for (id, call, left, prio, other) in
+                            [(a, t, true, pt, ps), (b, s, false, ps, pt)]
+                        {
+                            if unfolded.len() < HISTORY
+                                && matches!(prio, DeltaPrio::Def(ReducibilityHints::Regular(_)))
+                                && prio.should_unfold_before(other)
+                            {
+                                unfolded.push((id, call, left));
+                            }
+                        }
+                    }
                     // Never allow `co_unfold` (mod-64 hashed bitset) to override Lean's
                     // strict `ReducibilityHints` height order (`Abbrev` > `Regular(h)` > `Opaque`)
                     // or unfold a `CM_IS_NAT_BUILTIN` prematurely: unfolding `Nat.sub` in lockstep
@@ -1197,7 +1382,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                                 && ut == c1 && us == c2 {
                                     self.scratch.adaptive.co_unfold.record(c1, c2);
                                 }
-                            return Ok(true);
+                            return Ok(EqualityStep::Done(true));
                         }
                         if let (Some(c1), Some(c2)) = (cid_t, cid_s)
                             && c1 != c2 && self.scratch.adaptive.co_unfold.is_coupled(c1, c2) {
@@ -1225,7 +1410,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 && ut == c1 && us == c2 {
                     self.scratch.adaptive.co_unfold.record(c1, c2);
                 }
-        Ok(eq)
+        Ok(EqualityStep::Done(eq))
     }
 
     #[inline]
@@ -1279,6 +1464,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     VmConfig { fuel: self.fuel },
                 );
                 let mut khook = KernelKHook {
+                    current_const_id: self.current_const_id,
                     decls: self.decls,
                     meta: self.meta,
                     code: self.code,
@@ -1289,6 +1475,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     infer_only_cache: &mut self.scratch.infer_only_cache,
                     defeq_cache: &mut self.scratch.defeq_cache,
                     adaptive: &mut self.scratch.adaptive,
+                    vm_stats: &mut self.scratch.vm_stats,
                     visible_limit: self.visible_limit,
                     verified_bitmap: self.verified_bitmap,
                     allow_forward_unsafe: self.allow_forward_unsafe,
@@ -1298,18 +1485,83 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     depth: self.depth + 1,
                     eta_depth: self.eta_depth,
                 };
-                let unfolded = vm.unfold_def_step(self.arena, id, &lvls, &args, &mut khook)?;
+                let unfolded = vm.unfold_def_step(self.arena, id, &lvls, &args, &mut khook);
                 self.fuel = vm.fuel;
                 let s = vm.stats;
                 let _ = vm;
                 self.add_vm_stats(s);
-                Ok(unfolded.unwrap_or(e))
+                Ok(unfolded?.unwrap_or(e))
             }
             _ => Ok(e),
         }
     }
 
+    // Congruence can force an argument that the selected case discards. Only
+    // change the order for a saturated function of the form λ …, rec … #i.
+    fn splits_on_parameter(&self, id: ConstId, arity: usize) -> bool {
+        if self.meta.get(id) & (CM_KIND_MASK | lbc_isa::CM_IS_NAT_BUILTIN) != CM_KIND_DEF {
+            return false;
+        }
+        let Some(ConstantInfo::Def(def)) = self.get_decl(id) else {
+            return false;
+        };
+        let mut body = def.value;
+        for _ in 0..arity {
+            let ExprKind::Lam { body: inner, .. } = self.arena.expr_kind(body) else {
+                return false;
+            };
+            body = inner;
+        }
+        let ExprKind::App { mut fn_expr, arg } = self.arena.expr_kind(body) else {
+            return false;
+        };
+        if self.arena.expr_node(arg).tag != ExprTag::BVar {
+            return false;
+        }
+        let mut prefix = 0;
+        while let ExprKind::App { fn_expr: f, .. } = self.arena.expr_kind(fn_expr) {
+            fn_expr = f;
+            prefix += 1;
+        }
+        let ExprKind::Const { id, .. } = self.arena.expr_kind(fn_expr) else {
+            return false;
+        };
+        matches!(self.get_decl(id), Some(ConstantInfo::Rec(r))
+            if !r.k && r.num_minors > 1 && r.major_idx() == prefix)
+    }
+
+    // The two calls may share a very expensive discriminant. Spend at most
+    // 128 units across both sides and charge even a failed probe. Only exact
+    // identity after ordinary delta/iota reduction can settle the comparison.
+    fn same_case_result(&mut self, t: ExprId, s: ExprId) -> Result<bool, KernelError> {
+        const LIMIT: u64 = 128;
+        if self.fuel < 2 * LIMIT {
+            return Ok(false);
+        }
+        let reserved = self.fuel - LIMIT;
+        self.fuel = LIMIT;
+        let result = (|| {
+            let left = self.unfold_one(t)?;
+            let left = self.whnf_core(left)?;
+            let right = self.unfold_one(s)?;
+            Ok(left == self.whnf_core(right)?)
+        })();
+        let exhausted = self.fuel == 0;
+        self.fuel += reserved;
+        match result {
+            Err(KernelError::Vm { err: VmError::OutOfFuel, .. }) if exhausted => Ok(false),
+            other => other,
+        }
+    }
+
     fn try_same_head_args(&mut self, t: ExprId, s: ExprId) -> Result<bool, KernelError> {
+        match self.compare_same_head(t, s)? {
+            EqualityStep::Done(ok) => Ok(ok),
+            EqualityStep::CompareArgs { a, b, .. } => self.is_def_eq(a, b),
+        }
+    }
+
+    fn compare_same_head(&mut self, t: ExprId, s: ExprId) -> Result<EqualityStep, KernelError> {
         // Zero-allocation lockstep spine walk: reject arity/head mismatches without any heap Vec!
         let mut th = t;
         let mut sh = s;
@@ -1346,7 +1598,9 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     th = ft;
                     sh = fs;
                 }
-                (ExprKind::App { .. }, _) | (_, ExprKind::App { .. }) => return Ok(false),
+                (ExprKind::App { .. }, _) | (_, ExprKind::App { .. }) => {
+                    return Ok(EqualityStep::Done(false));
+                }
                 _ => break,
             }
         }
@@ -1373,35 +1627,67 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     b1[..n]
                         .iter()
                         .zip(b2[..n].iter())
-                        .all(|(&a, &b)| level::is_equiv(self.arena, a, b))
+                        .all(|(&a, &b)| self.levels_equiv(a, b))
                 } else {
                     let v1 = l1.to_vec();
                     let v2 = l2.to_vec();
                     v1.iter()
                         .zip(v2.iter())
-                        .all(|(&a, &b)| level::is_equiv(self.arena, a, b))
+                        .all(|(&a, &b)| self.levels_equiv(a, b))
                 }
             }
             (ExprKind::FVar(a), ExprKind::FVar(b)) if a == b => true,
             _ => false,
         };
         if !heads_eq {
-            return Ok(false);
+            return Ok(EqualityStep::Done(false));
         }
-        if arity <= 16 {
-            for i in (0..arity).rev() {
-                if !self.is_def_eq(stack_t[i], stack_s[i])? {
-                    return Ok(false);
-                }
-            }
+        if arity == 0 {
+            return Ok(EqualityStep::Done(true));
+        }
+        let (ta, sa) = if arity <= 16 {
+            (&stack_t[..arity], &stack_s[..arity])
         } else {
-            for i in (0..heap_t.len()).rev() {
-                if !self.is_def_eq(heap_t[i], heap_s[i])? {
-                    return Ok(false);
-                }
+            (heap_t.as_slice(), heap_s.as_slice())
+        };
+        if arity >= 2
+            && ta != sa
+            && let ExprKind::Const { id, .. } = self.arena.expr_kind(th)
+            && self.splits_on_parameter(id, arity)
+            && self.same_case_result(t, s)?
+        {
+            return Ok(EqualityStep::Done(true));
+        }
+        // Arguments are stored last-to-first. Compare the prefix in binder
+        // order and leave the final argument to the caller's work stack.
+        for i in (1..arity).rev() {
+            if !self.is_def_eq(ta[i], sa[i])? {
+                return Ok(EqualityStep::Done(false));
             }
         }
-        Ok(true)
+        if ta[0] == sa[0] {
+            return Ok(EqualityStep::Done(true));
+        }
+        Ok(EqualityStep::CompareArgs {
+            left: t,
+            right: s,
+            a: ta[0],
+            b: sa[0],
+        })
+    }
+
+    // Reopening the same binder with fresh IDs defeats memoization of a
+    // shared proof DAG. Reuse only assumption variables, never local lets.
+    // The exact domain (including outer fvars) fixes the type, and the
+    // context depth keeps simultaneously live binders distinct.
+    fn push_eq_local(&mut self, ty: ExprId) -> ExprId {
+        let key = (ty, self.lctx_len() as u32);
+        if let Some(id) = self.scratch.eq_locals.get(key) {
+            self.scratch.lctx.push(LocalDecl { id, ty, val: None });
+            return self.arena.mk_fvar(id);
+        }
+        self.scratch.eq_locals.insert(key, self.scratch.next_fvar);
+        self.push_local(ty, None)
     }
 
     fn is_def_eq_whnf(&mut self, t: ExprId, s: ExprId) -> Result<bool, KernelError> {
@@ -1417,7 +1703,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
         }
 
         let structural = match (self.arena.expr_kind(t), self.arena.expr_kind(s)) {
-            (ExprKind::Sort(u), ExprKind::Sort(v)) => level::is_equiv(self.arena, u, v),
+            (ExprKind::Sort(u), ExprKind::Sort(v)) => self.levels_equiv(u, v),
             (ExprKind::FVar(a), ExprKind::FVar(b)) => a == b,
             (ExprKind::LitStr(a), ExprKind::LitStr(b)) => a == b,
             (
@@ -1437,7 +1723,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     let v2 = l2.to_vec();
                     v1.iter()
                         .zip(v2.iter())
-                        .all(|(&a, &b)| level::is_equiv(self.arena, a, b))
+                        .all(|(&a, &b)| self.levels_equiv(a, b))
                 }
             }
             (
@@ -1469,7 +1755,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     return Ok(false);
                 }
                 let saved = self.lctx_len();
-                let fv = self.push_local(d1, None);
+                let fv = self.push_eq_local(d1);
                 let ob1 = instantiate_one(self.arena, b1, fv);
                 let ob2 = instantiate_one(self.arena, b2, fv);
                 let ok = self.is_def_eq(ob1, ob2)?;
@@ -1486,7 +1772,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 ExprKind::Lam { body: b2, .. },
             ) => {
                 let saved = self.lctx_len();
-                let fv = self.push_local(d1, None);
+                let fv = self.push_eq_local(d1);
                 let ob1 = instantiate_one(self.arena, b1, fv);
                 let ob2 = instantiate_one(self.arena, b2, fv);
                 let ok = self.is_def_eq(ob1, ob2)?;
@@ -1503,7 +1789,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 _,
             ) => {
                 let saved = self.lctx_len();
-                let fv = self.push_local(d, None);
+                let fv = self.push_eq_local(d);
                 let ob = instantiate_one(self.arena, b, fv);
                 let s_app = self.arena.mk_app(s, fv);
                 let ok = self.is_def_eq(ob, s_app)?;
@@ -1519,7 +1805,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 },
             ) => {
                 let saved = self.lctx_len();
-                let fv = self.push_local(d, None);
+                let fv = self.push_eq_local(d);
                 let ob = instantiate_one(self.arena, b, fv);
                 let t_app = self.arena.mk_app(t, fv);
                 let ok = self.is_def_eq(t_app, ob)?;
@@ -1618,7 +1904,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
         None
     }
 
-    fn charge_nat_step(&mut self) -> Result<(), KernelError> {
+    fn charge_comparison_step(&mut self) -> Result<(), KernelError> {
         // Traversal still costs fuel when both WHNFs came from caches.
         self.fuel = self.fuel.checked_sub(1).ok_or(VmError::OutOfFuel)?;
         Ok(())
@@ -1640,7 +1926,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
             if n.to_u64() == Some(offset) {
                 return Ok(false);
             }
-            self.charge_nat_step()?;
+            self.charge_comparison_step()?;
             offset += 1;
             other = self.whnf_core(arg)?;
             // A literal never unfolds. Follow the same one-sided lazy delta
@@ -2124,6 +2410,24 @@ impl DeltaPrio {
     }
 }
 
+pub(crate) fn register_names(
+    arena: &Arena,
+    decls: &[ConstantInfo],
+    start: usize,
+    names: &mut GenMap<NameId, ConstId>,
+) -> Result<(), KernelError> {
+    for (i, decl) in decls.iter().enumerate().skip(start) {
+        let name = decl.header().name;
+        let id = ConstId(i as u32);
+        if names.get(name).is_some_and(|prev| prev != id) {
+            return Err(KernelError::DuplicateDeclaration(diagnostic_name(arena, name)));
+        }
+        names.insert(name, id);
+        inductive::check_rec_slot(arena, decls, names, decl)?;
+    }
+    Ok(())
+}
+
 /// Verify a single declaration incrementally in-place inside `ScratchArena` **without**
 /// running apoptosis or adaptive horizon melting yet.
 ///
@@ -2153,7 +2457,7 @@ pub fn verify_decl_in_scratch(
             Err(mut err) => {
                 if let KernelError::Vm { const_name, .. } = &mut err
                     && const_name.is_empty() {
-                        *const_name = tc.arena.format_name(decl.header().name);
+                        *const_name = diagnostic_name(tc.arena, decl.header().name);
                     }
                 Err(err)
             }
@@ -2237,9 +2541,11 @@ pub fn verify_all_topological<F: FnMut(&Arena, usize)>(
     mut on_verified: F,
 ) -> Result<usize, KernelError> {
     let n = decls.len();
+    register_names(arena, decls, 0, &mut GenMap::with_capacity(n))?;
     let mut state: Vec<u8> = alloc::vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = verified
     let mut verified_bits: Vec<u64> = alloc::vec![0u64; n.div_ceil(64) + 1];
     let mut stack: Vec<usize> = Vec::with_capacity(64);
+    let mut pending = Vec::new();
     let mut count = 0usize;
 
     for root in 0..n {
@@ -2252,7 +2558,15 @@ pub fn verify_all_topological<F: FnMut(&Arena, usize)>(
                 stack.pop();
                 continue;
             }
-            state[cur] = 1;
+            if state[cur] == 0 {
+                state[cur] = 1;
+                scratch.collect_pending_refs(arena, &decls[cur], &state, &mut pending);
+                if !pending.is_empty() {
+                    // Keep siblings unseen until popped so they can depend on each other.
+                    stack.extend(pending.drain(..).rev());
+                    continue;
+                }
+            }
             match verify_decl_with_bitmap(
                 arena,
                 decls,

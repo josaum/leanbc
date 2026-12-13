@@ -22,6 +22,7 @@ pub enum FormatError {
     UnsupportedVersion(u16),
     ChecksumMismatch { expected: u64, actual: u64 },
     InvalidUtf8,
+    NonCanonicalName,
     InvalidTag(&'static str, u8),
     OutOfBounds(&'static str),
 }
@@ -36,6 +37,7 @@ impl fmt::Display for FormatError {
                 write!(f, ".lbc checksum mismatch: expected 0x{expected:016x}, got 0x{actual:016x}")
             }
             Self::InvalidUtf8 => write!(f, "invalid UTF-8 in string pool"),
+            Self::NonCanonicalName => write!(f, "non-canonical name in .lbc pool"),
             Self::InvalidTag(what, tag) => write!(f, "invalid {what} tag {tag}"),
             Self::OutOfBounds(what) => write!(f, "out-of-bounds index in {what}"),
         }
@@ -616,6 +618,23 @@ impl Bundle {
         }
         arena.rebuild_indices();
 
+        // The kernel keys declaration uniqueness and generated names by
+        // interned ID. A serialized pool must not give one name several IDs.
+        let mut big_components = alloc::collections::BTreeMap::new();
+        for (i, &node) in arena.names.iter().enumerate() {
+            let canonical = match node {
+                NameNode::Str { s, .. } => arena.lookup_str(arena.get_str(s)) == Some(s),
+                NameNode::BigNum { n, .. } => {
+                    let value = arena.get_bignat(n);
+                    value.to_u64().is_none() && *big_components.entry(value).or_insert(n) == n
+                }
+                _ => true,
+            };
+            if !canonical || arena.lookup_name(node) != Some(NameId(i as u32)) {
+                return Err(FormatError::NonCanonicalName);
+            }
+        }
+
         // 6. Code section
         let code_len = r.u32()? as usize;
         let mut code = Vec::with_capacity(code_len.min(65536));
@@ -904,6 +923,30 @@ mod tests {
         });
         let err = Bundle::decode(&b_fwd.encode()).unwrap_err();
         assert!(matches!(err, FormatError::OutOfBounds(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn decode_rejects_aliases_of_interned_names() {
+        let mut b = Bundle::new();
+        let name = b.arena.mk_name_path("P");
+        let node = b.arena.names[name.0 as usize];
+        b.arena.names.push(node);
+        assert!(matches!(
+            Bundle::decode(&b.encode()),
+            Err(FormatError::NonCanonicalName)
+        ));
+
+        b.arena.names.pop();
+        let NameNode::Str { parent, s } = node else {
+            unreachable!()
+        };
+        let alias = StrId(b.arena.str_spans.len() as u32);
+        b.arena.str_spans.push(b.arena.str_spans[s.0 as usize]);
+        b.arena.names.push(NameNode::Str { parent, s: alias });
+        assert!(matches!(
+            Bundle::decode(&b.encode()),
+            Err(FormatError::NonCanonicalName)
+        ));
     }
 
     #[test]

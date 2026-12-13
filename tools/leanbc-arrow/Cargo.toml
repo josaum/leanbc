@@ -1,0 +1,17 @@
+[package]
+name = "leanbc-arrow"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+# Keep the Arrow codecs and their build graph out of the kernel workspace.
+[workspace]
+
+[dependencies]
+lbc-isa = { path = "../../crates/lbc-isa" }
+lbc-olean = { path = "../../crates/lbc-olean" }
+lbc-kernel = { path = "../../crates/lbc-kernel" }
+arrow-array = "=58.3.0"
+arrow-schema = "=58.3.0"
+arrow-ipc = { version = "=58.3.0", features = ["zstd"] }

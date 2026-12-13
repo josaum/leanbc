@@ -1,7 +1,18 @@
 use alloc::string::String;
 use core::fmt;
-use lbc_isa::{ConstId, ExprId};
+use lbc_isa::{Arena, ConstId, ExprId, NameId};
 use lbc_vm::VmError;
+
+/// The C/WASM API only reports status codes. Let status-only builds omit
+/// the name formatter while keeping all checks and error variants intact.
+#[inline]
+pub(crate) fn diagnostic_name(arena: &Arena, name: NameId) -> String {
+    if cfg!(feature = "diagnostic-names") {
+        arena.format_name(name)
+    } else {
+        String::new()
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum KernelError {
@@ -10,6 +21,7 @@ pub enum KernelError {
         err: VmError,
     },
     UnknownConst(ConstId),
+    DuplicateDeclaration(String),
     UnexpectedBVar(u32),
     UnknownFVar(u32),
     LevelArityMismatch {
@@ -92,6 +104,7 @@ impl fmt::Display for KernelError {
                 }
             }
             Self::UnknownConst(c) => write!(f, "unknown constant {c}"),
+            Self::DuplicateDeclaration(name) => write!(f, "duplicate declaration `{name}`"),
             Self::UnexpectedBVar(i) => write!(f, "unbound de Bruijn index #{i}"),
             Self::UnknownFVar(i) => write!(f, "unknown local fvar #{i}"),
             Self::LevelArityMismatch {

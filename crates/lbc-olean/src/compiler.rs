@@ -10,7 +10,7 @@ use lbc_isa::{
     ExprId, ExprKind, InductiveVal, LevelId, LevelNode, NameId, NameNode, OpaqueVal, Op, QuotVal,
     RecursorRule, RecursorVal, TheoremVal,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug, Default)]
@@ -105,10 +105,18 @@ fn lower_modules(modules: &[LoadedModule]) -> Result<(Bundle, CompileStats), Ole
         Vec::with_capacity(modules.len());
 
     for m in modules {
+        // A public declaration may have a private body, but neither layer
+        // may contain two occurrences of the same interned name.
+        let mut layer_names = HashSet::with_capacity(m.public.constants.len());
         let mut pub_nc = HashMap::new();
         stats.shared_expr_hits += m.public.shared_expr_hits;
         for ci in &m.public.constants {
             let nid = intern_raw_name(&m.public, ci.val().name, &mut bundle.arena, &mut pub_nc);
+            if !layer_names.insert(nid) {
+                return Err(OleanError::DuplicateDeclaration(
+                    bundle.arena.format_name(nid),
+                ));
+            }
             if let Some(&slot) = const_map.get(&nid) {
                 pending[slot].raw_mod = &m.public;
                 pending[slot].info = ci;
@@ -124,11 +132,17 @@ fn lower_modules(modules: &[LoadedModule]) -> Result<(Bundle, CompileStats), Ole
             }
         }
         let priv_nc = if let Some(ref pm) = m.private {
+            layer_names.clear();
             stats.private_parts_loaded += 1;
             stats.shared_expr_hits += pm.shared_expr_hits;
             let mut pnc = HashMap::new();
             for ci in &pm.constants {
                 let nid = intern_raw_name(pm, ci.val().name, &mut bundle.arena, &mut pnc);
+                if !layer_names.insert(nid) {
+                    return Err(OleanError::DuplicateDeclaration(
+                        bundle.arena.format_name(nid),
+                    ));
+                }
                 if let Some(&slot) = const_map.get(&nid) {
                     // Only overwrite if private has a fuller definition/theorem body or replaces an axiom stub.
                     let replace = matches!(
@@ -451,12 +465,13 @@ fn lower_level(
         RawLevel::Max(u, v) => {
             let lu = lower_level(raw_mod, *u, arena, nc, lp_pos, lvl_cache);
             let lv = lower_level(raw_mod, *v, arena, nc, lp_pos, lvl_cache);
-            arena.lvl_max(lu, lv)
+            // Preserve the same raw levels as the streaming reader.
+            arena.intern_level(LevelNode::Max(lu, lv))
         }
         RawLevel::IMax(u, v) => {
             let lu = lower_level(raw_mod, *u, arena, nc, lp_pos, lvl_cache);
             let lv = lower_level(raw_mod, *v, arena, nc, lp_pos, lvl_cache);
-            arena.lvl_imax(lu, lv)
+            arena.intern_level(LevelNode::IMax(lu, lv))
         }
         RawLevel::Param(rn) => {
             let nid = intern_raw_name(raw_mod, *rn, arena, nc);
@@ -702,6 +717,31 @@ fn emit_lazy_arg(arena: &Arena, arg: ExprId, cb: &mut CodeBuilder) {
 mod tests {
     use super::*;
     use crate::loader::default_lean_search_paths;
+
+    #[test]
+    fn a_layer_cannot_redeclare_a_name() {
+        let paths = default_lean_search_paths();
+        let Some(path) = paths
+            .iter()
+            .map(|p| p.join("Init/Prelude.olean"))
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        let mut module = ModuleLoader::new(paths).load_single(&path).unwrap();
+        let duplicate = module.public.constants[0].clone();
+        module.public.constants.push(duplicate);
+        assert!(matches!(
+            lower_modules(core::slice::from_ref(&module)),
+            Err(OleanError::DuplicateDeclaration(_))
+        ));
+        module.private = Some(module.public.clone());
+        module.public.constants.pop();
+        assert!(matches!(
+            lower_modules(&[module]),
+            Err(OleanError::DuplicateDeclaration(_))
+        ));
+    }
 
     #[test]
     fn parse_and_compile_live_init_prelude() {

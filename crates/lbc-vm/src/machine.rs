@@ -14,6 +14,9 @@ use lbc_isa::{
     WellKnownTag, matches_schema,
 };
 
+mod lazy;
+use lazy::Demand;
+
 const NAT_PROBE_MAX_FUEL: u64 = 128;
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -102,13 +105,31 @@ impl Default for VmConfig {
 
 #[derive(Copy, Clone, Default, Debug)]
 pub struct VmStats {
+    /// WHNF and WHNF-core requests, including leaf and cache hits. A kernel
+    /// request delegated to the VM counts once. Continuation probes are internal.
+    pub whnf_calls: u64,
     pub bytecode_steps: u64,
+    /// Head steps in the closed-term evaluator, including work before fallback.
+    pub lazy_steps: u64,
+    /// Subset of lazy_steps spent on demands that resumed ordinary reduction.
+    pub lazy_fallback_steps: u64,
     pub bytecode_calls: u64,
     pub nat_fast_ops: u64,
     pub rec_reductions: u64,
     pub proj_reductions: u64,
     pub quot_reductions: u64,
     pub rewrite_hits: u64,
+}
+
+impl VmStats {
+    pub fn steps(&self) -> u64 {
+        self.bytecode_steps
+            + self.lazy_steps
+            + self.rec_reductions
+            + self.proj_reductions
+            + self.quot_reductions
+            + self.nat_fast_ops
+    }
 }
 
 /// Dual-tier WHNF memoization caches with O(1) generation-stamped resets and probe telemetry:
@@ -120,7 +141,12 @@ pub struct VmCaches {
     pub perm_whnf: GenMap<ExprId, ExprId>,
     pub whnf: GenMap<ExprId, ExprId>,
     pub whnf_core: GenMap<ExprId, ExprId>,
-    pub whnf_nat: GenMap<ExprId, ExprId>,
+    /// First-use markers and slots for arithmetic values consumed by another
+    /// arithmetic operation. Evicted keys fall back to normal WHNF interning
+    /// on reuse, bounding recomputation even on a highly shared DAG.
+    whnf_nat: GenMap<ExprId, u32>,
+    nat_values: Vec<(ExprId, BigNat)>,
+    nat_cursor: usize,
     /// Reusable spill buffer for string-literal codepoints longer than 64 chars (zero steady-state alloc).
     pub str_char_buf: Vec<u32>,
     // Rolling window telemetry drained by `AdaptiveCtrl::sync_and_maybe_melt`.
@@ -144,6 +170,8 @@ impl VmCaches {
             whnf: GenMap::with_capacity(1024),
             whnf_core: GenMap::with_capacity(1024),
             whnf_nat: GenMap::with_capacity(256),
+            nat_values: Vec::new(),
+            nat_cursor: 0,
             str_char_buf: Vec::new(),
             win_lookups: 0,
             win_probes: 0,
@@ -161,6 +189,8 @@ impl VmCaches {
             whnf: GenMap::placeholder(),
             whnf_core: GenMap::placeholder(),
             whnf_nat: GenMap::placeholder(),
+            nat_values: Vec::new(),
+            nat_cursor: 0,
             str_char_buf: Vec::new(),
             win_lookups: 0,
             win_probes: 0,
@@ -170,12 +200,113 @@ impl VmCaches {
         }
     }
 
-    /// O(1) clear of ephemeral per-declaration caches, keeping crystallized `perm_whnf` warm.
+    // Up to 32 MiB of limbs per verifier. Smaller values already have
+    // cheap literal representations. Never store slot numbers in ExprIds.
+    const NAT_SLOTS: usize = 256;
+    const MAX_LIMBS: usize = 16_384;
+
+    fn remember_nat(&mut self, expr: ExprId, n: &BigNat) {
+        let mut slot = u32::MAX;
+        if let BigNat::Big(words) = n
+            && (64..=Self::MAX_LIMBS).contains(&words.len())
+        {
+            slot = self.nat_cursor as u32;
+            if self.nat_cursor == self.nat_values.len() {
+                self.nat_values.push((expr, n.clone()));
+            } else {
+                self.nat_values[self.nat_cursor] = (expr, n.clone());
+            }
+            self.nat_cursor = (self.nat_cursor + 1) % Self::NAT_SLOTS;
+        }
+        self.whnf_nat.insert(expr, slot);
+    }
+
+    #[inline]
+    fn cached_nat(&self, expr: ExprId) -> Option<&BigNat> {
+        let slot = self.whnf_nat.get(expr)?;
+        let (key, value) = self.nat_values.get(slot as usize)?;
+        // A slot can have wrapped since this expression was first seen.
+        (*key == expr).then_some(value)
+    }
+
+    /// One logical miss can involve both a permanent and a scratch table lookup.
+    #[inline]
+    pub fn probe_whnf_cache(
+        &mut self,
+        arena: &Arena,
+        expr: ExprId,
+        unfold_defs: bool,
+    ) -> Option<ExprId> {
+        let node = arena.expr_node(expr);
+        if node.is_whnf_leaf() {
+            return Some(expr);
+        }
+        if unfold_defs {
+            if !expr.is_scratch() {
+                let (hit, probes) = self.perm_whnf.get_instrumented(expr);
+                self.win_lookups += 1;
+                self.win_probes += probes as u64;
+                if let Some(c) = hit {
+                    self.win_perm_hits += 1;
+                    return Some(c);
+                }
+            }
+            let (hit, probes) = self.whnf.get_instrumented(expr);
+            self.win_lookups += 1;
+            self.win_probes += probes as u64;
+            if let Some(c) = hit {
+                self.win_scratch_hits += 1;
+                return Some(c);
+            }
+        } else {
+            let (hit, probes) = self.whnf_core.get_instrumented(expr);
+            self.win_lookups += 1;
+            self.win_probes += probes as u64;
+            if let Some(c) = hit {
+                self.win_scratch_hits += 1;
+                return Some(c);
+            }
+        }
+        self.win_misses += 1;
+        None
+    }
+
+    #[inline]
+    pub fn store_whnf_cache(
+        &mut self,
+        arena: &Arena,
+        orig_expr: ExprId,
+        res: ExprId,
+        unfold_defs: bool,
+    ) {
+        let node = arena.expr_node(orig_expr);
+        if node.is_whnf_leaf() {
+            return;
+        }
+        if unfold_defs {
+            if !orig_expr.is_scratch()
+                && !res.is_scratch()
+                && !node.has_fvar()
+                && !node.has_loose_bvars()
+            {
+                self.perm_whnf.insert(orig_expr, res);
+            } else {
+                self.whnf.insert(orig_expr, res);
+            }
+        } else {
+            self.whnf_core.insert(orig_expr, res);
+        }
+    }
+
+    /// Reset ephemeral maps by generation and drop up to NAT_SLOTS owned numbers.
+    /// Keep the permanent tier warm across declarations.
     #[inline(always)]
     pub fn clear_ephemeral(&mut self) {
         self.whnf.clear();
         self.whnf_core.clear();
         self.whnf_nat.clear();
+        self.nat_values.clear();
+        self.nat_cursor = 0;
     }
 
     /// O(1) horizon melt of the crystallized `perm_whnf` tier (generation bump).
@@ -188,9 +319,7 @@ impl VmCaches {
     #[inline(always)]
     pub fn clear(&mut self) {
         self.perm_whnf.clear();
-        self.whnf.clear();
-        self.whnf_core.clear();
-        self.whnf_nat.clear();
+        self.clear_ephemeral();
     }
 }
 
@@ -201,6 +330,10 @@ enum NatHead {
 }
 
 enum WhnfFrame<'a> {
+    MemoRec {
+        app: ExprId,
+        unfold_defs: bool,
+    },
     Proj {
         type_id: ConstId,
         field_idx: u32,
@@ -380,6 +513,7 @@ impl<'a, 'c> Vm<'a, 'c> {
         unfold_defs: bool,
         k_hook: &mut K,
     ) -> Result<ExprId, VmError> {
+        self.stats.whnf_calls += 1;
         // 1-cycle zero-divisor short-circuit: BVar/Sort/Lam/Pi/Lit are ALWAYS already in WHNF!
         let node = arena.expr_node(orig_expr);
         if node.is_whnf_leaf() {
@@ -397,34 +531,22 @@ impl<'a, 'c> Vm<'a, 'c> {
             return Ok(orig_expr);
         }
 
-        if unfold_defs {
-            if !orig_expr.is_scratch() {
-                let (hit, probes) = self.caches.perm_whnf.get_instrumented(orig_expr);
-                self.caches.win_lookups += 1;
-                self.caches.win_probes += probes as u64;
-                if let Some(c) = hit {
-                    self.caches.win_perm_hits += 1;
-                    return Ok(c);
-                }
-            }
-            let (hit, probes) = self.caches.whnf.get_instrumented(orig_expr);
-            self.caches.win_lookups += 1;
-            self.caches.win_probes += probes as u64;
-            if let Some(c) = hit {
-                self.caches.win_scratch_hits += 1;
-                return Ok(c);
-            }
-        } else {
-            let (hit, probes) = self.caches.whnf_core.get_instrumented(orig_expr);
-            self.caches.win_lookups += 1;
-            self.caches.win_probes += probes as u64;
-            if let Some(c) = hit {
-                self.caches.win_scratch_hits += 1;
-                return Ok(c);
-            }
+        if let Some(hit) = self.caches.probe_whnf_cache(arena, orig_expr, unfold_defs) {
+            return Ok(hit);
         }
-        self.caches.win_misses += 1;
+        self.whnf_after_miss(arena, orig_expr, unfold_defs, k_hook)
+    }
 
+    /// Continue a request after the caller checked leaves and missed both
+    /// cache tiers. The kernel also has this fast path to avoid constructing
+    /// a VM for cache hits. Keep the fuel and recursion checks here.
+    pub fn whnf_after_miss<K: KRuleHook>(
+        &mut self,
+        arena: &mut Arena,
+        orig_expr: ExprId,
+        unfold_defs: bool,
+        k_hook: &mut K,
+    ) -> Result<ExprId, VmError> {
         if self.call_depth > 1024 {
             return Err(VmError::CallDepthExceeded(orig_expr.0));
         }
@@ -432,19 +554,8 @@ impl<'a, 'c> Vm<'a, 'c> {
         let res = self.whnf_impl_uncached(arena, orig_expr, unfold_defs, k_hook);
         self.call_depth -= 1;
         let res = res?;
-        if unfold_defs {
-            if !orig_expr.is_scratch()
-                && !res.is_scratch()
-                && !node.has_fvar()
-                && !node.has_loose_bvars()
-            {
-                self.caches.perm_whnf.insert(orig_expr, res);
-            } else {
-                self.caches.whnf.insert(orig_expr, res);
-            }
-        } else {
-            self.caches.whnf_core.insert(orig_expr, res);
-        }
+        self.caches
+            .store_whnf_cache(arena, orig_expr, res, unfold_defs);
         Ok(res)
     }
 
@@ -461,8 +572,20 @@ impl<'a, 'c> Vm<'a, 'c> {
         let mut frames: Vec<WhnfFrame<'a>> = Vec::new();
         loop {
             self.tick()?;
-            let done_val: Option<ExprId> = if !frames.is_empty() {
-                self.probe_whnf_cache(arena, expr, unfold_defs)
+            // Only a full reduction inside an arithmetic operand can consume
+            // an unboxed number. A caller expecting a term must get a real ID.
+            let mut immediate = if unfold_defs
+                && !self.caches.nat_values.is_empty()
+                && matches!(frames.last(), Some(WhnfFrame::NatExtract { .. }))
+            {
+                self.caches.cached_nat(expr).cloned()
+            } else {
+                None
+            };
+            let done_val: Option<ExprId> = if immediate.is_some() {
+                Some(expr)
+            } else if !frames.is_empty() {
+                self.caches.probe_whnf_cache(arena, expr, unfold_defs)
             } else {
                 None
             };
@@ -563,18 +686,16 @@ impl<'a, 'c> Vm<'a, 'c> {
 
                     if let ExprKind::Lam { .. } = arena.expr_kind(head_whnf) {
                         let mut cur = head_whnf;
-                        let mut subst = Vec::new();
                         let mut consumed = 0usize;
                         while consumed < args.len() {
                             if let ExprKind::Lam { body, .. } = arena.expr_kind(cur) {
-                                subst.push(args[consumed]);
                                 consumed += 1;
                                 cur = body;
                             } else {
                                 break;
                             }
                         }
-                        let mut next = instantiate_bvars_rev(arena, cur, &subst);
+                        let mut next = instantiate_bvars_rev(arena, cur, &args[..consumed]);
                         for &rem in &args[consumed..] {
                             next = arena.mk_app(next, rem);
                         }
@@ -731,6 +852,29 @@ impl<'a, 'c> Vm<'a, 'c> {
                                 }
                             }
                             CM_KIND_DEF => {
+                                if unfold_defs && cmeta & CM_IS_NAT_BUILTIN == 0 {
+                                    // Run only after a cache miss for the original demand.
+                                    // A projection selects its field without forcing it.
+                                    let demand = match frames.last() {
+                                        Some(WhnfFrame::Proj { type_id, field_idx, orig_struct, .. })
+                                            if *orig_struct == expr => Some(Demand::Field(*type_id, *field_idx)),
+                                        Some(WhnfFrame::NatExtract { orig_arg, tried_full: true, .. })
+                                            if *orig_arg == expr => Some(Demand::Numeral),
+                                        _ => None,
+                                    };
+                                    if let Some(demand) = demand
+                                        && let Some(result) = self.reduce_closed(arena, expr, demand, k_hook)
+                                    {
+                                        expr = result?;
+                                        if matches!(demand, Demand::Field(..))
+                                            && let Some(WhnfFrame::Proj { saved_unfold, .. }) = frames.pop()
+                                        {
+                                            self.stats.proj_reductions += 1;
+                                            unfold_defs = saved_unfold;
+                                        }
+                                        continue;
+                                    }
+                                }
                                 if unfold_defs
                                     && let Some(next) = self.unfold_def_app(
                                         arena,
@@ -769,6 +913,9 @@ impl<'a, 'c> Vm<'a, 'c> {
                     return Ok(val);
                 };
                 match frame {
+                    WhnfFrame::MemoRec { app, unfold_defs } => {
+                        self.caches.store_whnf_cache(arena, app, val, unfold_defs);
+                    }
                     WhnfFrame::Proj {
                         type_id,
                         field_idx,
@@ -776,7 +923,7 @@ impl<'a, 'c> Vm<'a, 'c> {
                         orig_struct,
                         saved_unfold,
                     } => {
-                        self.store_whnf_cache(arena, orig_struct, val, true);
+                        self.caches.store_whnf_cache(arena, orig_struct, val, true);
                         if let ExprKind::LitStr(sid) = arena.expr_kind(val)
                             && let Some(expanded) = string_lit_to_ctor(
                                 arena,
@@ -819,7 +966,7 @@ impl<'a, 'c> Vm<'a, 'c> {
                         orig_head,
                         saved_unfold,
                     } => {
-                        self.store_whnf_cache(arena, orig_head, val, false);
+                        self.caches.store_whnf_cache(arena, orig_head, val, false);
                         if val == orig_head {
                             // Head is already in WHNF and wasn't `Lam`/`Const` (e.g. FVar/BVar/stuck Proj).
                             if let ExprKind::FVar(fid) = arena.expr_kind(val)
@@ -853,7 +1000,8 @@ impl<'a, 'c> Vm<'a, 'c> {
                         saved_unfold,
                     } => {
                         let major_idx = rec.major_idx();
-                        self.store_whnf_cache(arena, args[major_idx], val, true);
+                        self.caches
+                            .store_whnf_cache(arena, args[major_idx], val, true);
                         if let ExprKind::LitStr(sid) = arena.expr_kind(val)
                             && let Some(expanded) = string_lit_to_ctor(
                                 arena,
@@ -876,6 +1024,28 @@ impl<'a, 'c> Vm<'a, 'c> {
                                 unfold_defs = true;
                                 break;
                             }
+                        // Different index expressions often reduce to the same
+                        // numeral. Key the entire call by that reduced major,
+                        // retaining motives, minor premises and trailing args.
+                        let mut memo = None;
+                        if val != args[major_idx]
+                            && matches!(
+                                arena.expr_kind(val),
+                                ExprKind::LitNatSmall(_) | ExprKind::LitNatBig(_)
+                            )
+                        {
+                            let mut app = head_whnf;
+                            for (i, &arg) in args.iter().enumerate() {
+                                app = arena.mk_app(app, if i == major_idx { val } else { arg });
+                            }
+                            if let Some(hit) =
+                                self.caches.probe_whnf_cache(arena, app, saved_unfold)
+                            {
+                                val = hit;
+                                continue;
+                            }
+                            memo = Some(app);
+                        }
                         let ctor_match = match self.extract_ctor_app(arena, val)? {
                             Some(m) => Some(m),
                             None => k_hook.to_ctor_when_structure(arena, self.caches, rec, val)?,
@@ -920,6 +1090,14 @@ impl<'a, 'c> Vm<'a, 'c> {
                             None
                         };
                         if let Some(next_expr) = reduced {
+                            // Cache only successful reductions, after the RHS
+                            // reaches WHNF in the original transparency mode.
+                            if let Some(app) = memo {
+                                frames.push(WhnfFrame::MemoRec {
+                                    app,
+                                    unfold_defs: saved_unfold,
+                                });
+                            }
                             expr = next_expr;
                             unfold_defs = saved_unfold;
                             break;
@@ -943,7 +1121,7 @@ impl<'a, 'c> Vm<'a, 'c> {
                         orig_head,
                         saved_unfold,
                     } => {
-                        self.store_whnf_cache(arena, args[5], val, true);
+                        self.caches.store_whnf_cache(arena, args[5], val, true);
                         let mut q_args = Vec::new();
                         let mut q_head = val;
                         while let ExprKind::App { fn_expr, arg } = arena.expr_kind(q_head) {
@@ -987,8 +1165,14 @@ impl<'a, 'c> Vm<'a, 'c> {
                         tried_full,
                         orig_arg,
                     } => {
-                        self.store_whnf_cache(arena, orig_arg, val, tried_full);
-                        match self.classify_nat_head(arena, val) {
+                        let head = if let Some(n) = immediate.take() {
+                            NatHead::Val(n)
+                        } else {
+                            self.caches
+                                .store_whnf_cache(arena, orig_arg, val, tried_full);
+                            self.classify_nat_head(arena, val)
+                        };
+                        match head {
                             NatHead::Succ(inner) => {
                                 frames.push(WhnfFrame::NatExtract {
                                     id,
@@ -1036,6 +1220,25 @@ impl<'a, 'c> Vm<'a, 'c> {
                                         break;
                                     }
                                     Some(a) => {
+                                        // The parent needs a number, not a term. Transfer the
+                                        // first result directly. Large shared intermediates
+                                        // can be reused from a bounded window of exact values.
+                                        if args.len() == 2
+                                            && matches!(
+                                                frames.last(),
+                                                Some(WhnfFrame::NatExtract { .. })
+                                            )
+                                            && (matches!(a, BigNat::Big(_))
+                                                || matches!(total, BigNat::Big(_)))
+                                            && self.caches.whnf_nat.get(orig_app).is_none()
+                                            && let Some(n) = Self::nat_arithmetic(tag, &a, &total)
+                                        {
+                                            self.caches.remember_nat(orig_app, &n);
+                                            self.tick()?; // charge the skipped literal step
+                                            self.stats.nat_fast_ops += 1;
+                                            immediate = Some(n);
+                                            continue;
+                                        }
                                         if let Some(base_res) =
                                             self.eval_nat_binop(arena, tag, &a, &total)
                                         {
@@ -1099,62 +1302,6 @@ impl<'a, 'c> Vm<'a, 'c> {
                     }
                 }
             }
-        }
-    }
-
-    #[inline]
-    fn probe_whnf_cache(&mut self, arena: &Arena, expr: ExprId, unfold_defs: bool) -> Option<ExprId> {
-        let node = arena.expr_node(expr);
-        if node.is_whnf_leaf() {
-            return Some(expr);
-        }
-        if unfold_defs {
-            if !expr.is_scratch() {
-                let (hit, probes) = self.caches.perm_whnf.get_instrumented(expr);
-                self.caches.win_lookups += 1;
-                self.caches.win_probes += probes as u64;
-                if let Some(c) = hit {
-                    self.caches.win_perm_hits += 1;
-                    return Some(c);
-                }
-            }
-            let (hit, probes) = self.caches.whnf.get_instrumented(expr);
-            self.caches.win_lookups += 1;
-            self.caches.win_probes += probes as u64;
-            if let Some(c) = hit {
-                self.caches.win_scratch_hits += 1;
-                return Some(c);
-            }
-        } else {
-            let (hit, probes) = self.caches.whnf_core.get_instrumented(expr);
-            self.caches.win_lookups += 1;
-            self.caches.win_probes += probes as u64;
-            if let Some(c) = hit {
-                self.caches.win_scratch_hits += 1;
-                return Some(c);
-            }
-        }
-        None
-    }
-
-    #[inline]
-    fn store_whnf_cache(&mut self, arena: &Arena, orig_expr: ExprId, res: ExprId, unfold_defs: bool) {
-        let node = arena.expr_node(orig_expr);
-        if node.is_whnf_leaf() {
-            return;
-        }
-        if unfold_defs {
-            if !orig_expr.is_scratch()
-                && !res.is_scratch()
-                && !node.has_fvar()
-                && !node.has_loose_bvars()
-            {
-                self.caches.perm_whnf.insert(orig_expr, res);
-            } else {
-                self.caches.whnf.insert(orig_expr, res);
-            }
-        } else {
-            self.caches.whnf_core.insert(orig_expr, res);
         }
     }
 
@@ -1290,27 +1437,6 @@ impl<'a, 'c> Vm<'a, 'c> {
         b: &BigNat,
     ) -> Option<ExprId> {
         let base_res = match tag {
-            WellKnownTag::NatAdd => arena.mk_lit_nat(a.add(b)),
-            WellKnownTag::NatSub => arena.mk_lit_nat(a.sub(b)),
-            WellKnownTag::NatMul => arena.mk_lit_nat(a.mul(b)),
-            WellKnownTag::NatDiv => arena.mk_lit_nat(a.div(b)),
-            WellKnownTag::NatMod => arena.mk_lit_nat(a.rem(b)),
-            WellKnownTag::NatPow => arena.mk_lit_nat(a.pow(b)?),
-            WellKnownTag::NatGcd => arena.mk_lit_nat(a.gcd(b)),
-            WellKnownTag::NatLand => arena.mk_lit_nat(a.bitwise_and(b)),
-            WellKnownTag::NatLor => arena.mk_lit_nat(a.bitwise_or(b)),
-            WellKnownTag::NatXor => arena.mk_lit_nat(a.bitwise_xor(b)),
-            WellKnownTag::NatShl => {
-                let sh = b.to_usize()?;
-                if sh > (1 << 20) {
-                    return None;
-                }
-                arena.mk_lit_nat(a.shl_usize(sh))
-            }
-            WellKnownTag::NatShr => {
-                let sh = b.to_usize().unwrap_or(usize::MAX);
-                arena.mk_lit_nat(a.shr_usize(sh))
-            }
             WellKnownTag::NatBeq => {
                 let cid = if a == b {
                     self.wk.bool_true?
@@ -1326,6 +1452,36 @@ impl<'a, 'c> Vm<'a, 'c> {
                     self.wk.bool_false?
                 };
                 arena.mk_const(cid, &[])
+            }
+            _ => arena.mk_lit_nat(Self::nat_arithmetic(tag, a, b)?),
+        };
+        Some(base_res)
+    }
+
+    fn nat_arithmetic(tag: WellKnownTag, a: &BigNat, b: &BigNat) -> Option<BigNat> {
+        let base_res = match tag {
+            WellKnownTag::NatAdd => a.add(b),
+            WellKnownTag::NatSub => a.sub(b),
+            WellKnownTag::NatMul => a.mul(b),
+            WellKnownTag::NatDiv => a.div(b),
+            WellKnownTag::NatMod => a.rem(b),
+            WellKnownTag::NatPow => a.pow(b)?,
+            WellKnownTag::NatGcd => a.gcd(b),
+            WellKnownTag::NatLand => a.bitwise_and(b),
+            WellKnownTag::NatLor => a.bitwise_or(b),
+            WellKnownTag::NatXor => a.bitwise_xor(b),
+            // Zero needs no allocation even if the count exceeds usize::MAX.
+            WellKnownTag::NatShl if a.is_zero() => BigNat::ZERO,
+            WellKnownTag::NatShl => {
+                let sh = b.to_usize()?;
+                if sh > (1 << 20) {
+                    return None;
+                }
+                a.shl_usize(sh)
+            }
+            WellKnownTag::NatShr => {
+                let sh = b.to_usize().unwrap_or(usize::MAX);
+                a.shr_usize(sh)
             }
             _ => return None,
         };
@@ -1624,7 +1780,13 @@ impl<'a, 'c> Vm<'a, 'c> {
                 }
 
                 Op::LetPush => {
-                    env.push(acc.clone());
+                    // A thunk captures the preceding environment. Retaining it in the
+                    // environment of the next let would recursively copy every prefix.
+                    // Read back the *unreduced* term once and share its arena ID.
+                    env.push(match &acc {
+                        VmVal::Thunk { .. } => VmVal::Expr(acc.quote(arena)),
+                        value => value.clone(),
+                    });
                 }
 
                 Op::EnvPop => {
@@ -2034,6 +2196,139 @@ mod tests {
     use lbc_isa::bytecode::CodeBuilder;
     use lbc_isa::decl::{ConstantHeader, DefinitionVal};
     use lbc_isa::{BinderInfo, Bundle, DefinitionSafety, ReducibilityHints};
+
+    #[test]
+    fn nat_window_checks_keys_after_wrap_and_drops_values_between_declarations() {
+        let mut caches = VmCaches::new();
+        let base = BigNat::ONE.shl_usize(4096);
+        for i in 0..=VmCaches::NAT_SLOTS as u32 {
+            let n = base.add(&BigNat::from_u64(i as u64));
+            caches.remember_nat(ExprId(i), &n);
+            assert_eq!(caches.cached_nat(ExprId(i)), Some(&n));
+        }
+        assert_eq!(caches.nat_values.len(), VmCaches::NAT_SLOTS);
+        assert!(caches.cached_nat(ExprId(0)).is_none());
+        assert!(caches.whnf_nat.get(ExprId(0)).is_some());
+        let huge = BigNat::ONE.shl_usize(VmCaches::MAX_LIMBS * 64);
+        caches.remember_nat(ExprId(1000), &huge);
+        assert!(caches.cached_nat(ExprId(1000)).is_none());
+        caches.clear_ephemeral();
+        assert!(caches.nat_values.is_empty());
+        assert!(caches.whnf_nat.get(ExprId(1)).is_none());
+        caches.remember_nat(ExprId(1), &base);
+        assert_eq!(caches.cached_nat(ExprId(1)), Some(&base));
+        caches.clear();
+        assert!(caches.cached_nat(ExprId(1)).is_none());
+    }
+
+    #[test]
+    fn let_bound_thunks_share_unreduced_terms() {
+        let mut arena = Arena::new();
+        let f = arena.mk_fvar(1);
+        let last = arena.mk_bvar(0);
+        let body = arena.mk_app(f, last);
+        let mut expected = arena.mk_lit_nat(BigNat::from_u64(7));
+        let mut cb = CodeBuilder::new();
+        let entry = cb.pos();
+        cb.emit(Op::NatSmall, 7);
+        cb.emit(Op::LetPush, 0);
+        for _ in 0..12 {
+            cb.emit(Op::EvalExpr, body.0);
+            cb.emit(Op::LetPush, 0);
+            expected = arena.mk_app(f, expected);
+        }
+        cb.emit(Op::Access, 0);
+        cb.emit(Op::Return, 0);
+        let known = WellKnown::default();
+        let meta = ConstMetaTable::default();
+        let mut caches = VmCaches::new();
+        let mut vm = Vm::new(
+            &[],
+            &meta,
+            &cb.words,
+            &known,
+            &mut caches,
+            VmConfig { fuel: 32 },
+        );
+        let result = vm
+            .exec_bytecode(
+                &mut arena,
+                entry,
+                &[],
+                Vec::new(),
+                Vec::new(),
+                true,
+                &mut NoKRule,
+            )
+            .unwrap();
+        assert!(matches!(result, VmVal::Expr(e) if e == expected));
+    }
+
+    #[test]
+    fn tail_branch_capture_preserves_binders_and_extra_arguments() {
+        let mut arena = Arena::new();
+        let name = arena.mk_name_path("x");
+        let level = arena.lvl_zero();
+        let ty = arena.mk_sort(level);
+        let head = arena.mk_fvar(1);
+        let arg = arena.mk_fvar(2);
+        let extra = arena.mk_fvar(3);
+        // (fun f x => f (fun _ => x)) head arg extra
+        let outer = arena.mk_bvar(1);
+        let branch = arena.mk_lam(name, ty, outer, BinderInfo::Default);
+        let body = arena.mk_app(outer, branch);
+        let inner = arena.mk_lam(name, ty, body, BinderInfo::Default);
+        let root = arena.mk_lam(name, ty, inner, BinderInfo::Default);
+        let mut cb = CodeBuilder::new();
+        let entry = crate::compile_chunk(&arena, root, &mut cb, &mut crate::CompileScratch::new());
+        let meta = ConstMetaTable::default();
+        let known = WellKnown::default();
+        let mut caches = VmCaches::new();
+        let mut vm = Vm::new(
+            &[],
+            &meta,
+            &cb.words,
+            &known,
+            &mut caches,
+            VmConfig { fuel: 3 },
+        );
+        let args = [head, arg, extra].into_iter().map(VmVal::Expr).collect();
+        let result = vm
+            .exec_bytecode(
+                &mut arena,
+                entry,
+                &[],
+                Vec::new(),
+                args,
+                false,
+                &mut NoKRule,
+            )
+            .unwrap();
+        let expected_branch = arena.mk_lam(name, ty, arg, BinderInfo::Default);
+        let expected_head = arena.mk_app(head, expected_branch);
+        let expected = arena.mk_app(expected_head, extra);
+        assert_eq!(result.quote(&mut arena), expected);
+    }
+
+    #[test]
+    fn shifting_zero_never_allocates_a_huge_integer() {
+        let mut arena = Arena::new();
+        let known = WellKnown::default();
+        let meta = ConstMetaTable::default();
+        let mut caches = VmCaches::new();
+        let vm = Vm::new(&[], &meta, &[], &known, &mut caches, VmConfig { fuel: 32 });
+        let zero = arena.mk_lit_nat(BigNat::ZERO);
+        let one = BigNat::from_u64(1);
+        let huge = one.shl_usize(64);
+        assert_eq!(
+            vm.eval_nat_binop(&mut arena, WellKnownTag::NatShl, &BigNat::ZERO, &huge),
+            Some(zero)
+        );
+        assert_eq!(
+            vm.eval_nat_binop(&mut arena, WellKnownTag::NatShl, &one, &huge),
+            None
+        );
+    }
 
     #[test]
     fn nat_operand_probe_reserves_fuel_for_fallback() {

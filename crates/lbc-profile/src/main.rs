@@ -641,11 +641,7 @@ fn stream_real_olean_corpora(
         lbcj_dataset,
         modules_streamed: sess.summary.modules_streamed,
         halted_decls,
-        total_vm_steps: sess.summary.vm_stats.bytecode_steps
-            + sess.summary.vm_stats.rec_reductions
-            + sess.summary.vm_stats.proj_reductions
-            + sess.summary.vm_stats.quot_reductions
-            + sess.summary.vm_stats.nat_fast_ops,
+        total_vm_steps: sess.summary.vm_stats.steps(),
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         session: sess,
     })

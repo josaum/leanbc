@@ -150,8 +150,18 @@ impl BigNat {
         let mut sb = [0u64; 1];
         let la = self.limbs_as_slice(&mut sa);
         let lb = other.limbs_as_slice(&mut sb);
+        // Keep the short factor in the outer loop. An all-zero row
+        // contributes no products and cannot produce a carry.
+        let (la, lb) = if la.len() <= lb.len() {
+            (la, lb)
+        } else {
+            (lb, la)
+        };
         let mut out = vec![0u64; la.len() + lb.len()];
         for (i, &av) in la.iter().enumerate() {
+            if av == 0 {
+                continue;
+            }
             let mut carry = 0u128;
             for (j, &bv) in lb.iter().enumerate() {
                 let prod = (av as u128) * (bv as u128) + (out[i + j] as u128) + carry;
@@ -361,10 +371,14 @@ impl BigNat {
         let mut sb = [0u64; 1];
         let la = self.limbs_as_slice(&mut sa);
         let lb = other.limbs_as_slice(&mut sb);
-        let n = la.len().max(lb.len());
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            out.push(*la.get(i).unwrap_or(&0) | *lb.get(i).unwrap_or(&0));
+        let (long, short) = if la.len() >= lb.len() {
+            (la, lb)
+        } else {
+            (lb, la)
+        };
+        let mut out = long.to_vec();
+        for (x, y) in out.iter_mut().zip(short) {
+            *x |= *y;
         }
         Self::from_limbs(out)
     }
@@ -377,10 +391,14 @@ impl BigNat {
         let mut sb = [0u64; 1];
         let la = self.limbs_as_slice(&mut sa);
         let lb = other.limbs_as_slice(&mut sb);
-        let n = la.len().max(lb.len());
-        let mut out = Vec::with_capacity(n);
-        for i in 0..n {
-            out.push(*la.get(i).unwrap_or(&0) ^ *lb.get(i).unwrap_or(&0));
+        let (long, short) = if la.len() >= lb.len() {
+            (la, lb)
+        } else {
+            (lb, la)
+        };
+        let mut out = long.to_vec();
+        for (x, y) in out.iter_mut().zip(short) {
+            *x ^= *y;
         }
         Self::from_limbs(out)
     }
@@ -452,6 +470,22 @@ mod tests {
         assert_eq!(b.sub(&a), BigNat::ZERO);
         assert_eq!(a.div(&BigNat::ZERO), BigNat::ZERO);
         assert_eq!(a.rem(&BigNat::ZERO), a);
+    }
+
+    #[test]
+    fn sparse_multiplication_and_unequal_width_bitwise_ops_preserve_high_words() {
+        let a = BigNat::from_limbs(vec![u64::MAX, 0, 1]);
+        let b = BigNat::from_limbs(vec![u64::MAX, u64::MAX, 0, 1]);
+        let expected = b.shl_usize(128).add(&b.shl_usize(64)).sub(&b);
+        assert_eq!(a.mul(&b), expected);
+        assert_eq!(b.mul(&a), expected);
+        let union = BigNat::from_limbs(vec![u64::MAX, u64::MAX, 1, 1]);
+        let xor = BigNat::from_limbs(vec![0, u64::MAX, 1, 1]);
+        assert_eq!(a.bitwise_or(&b), union);
+        assert_eq!(b.bitwise_or(&a), union);
+        assert_eq!(a.bitwise_xor(&b), xor);
+        assert_eq!(b.bitwise_xor(&a), xor);
+        assert_eq!(a.bitwise_xor(&a), BigNat::ZERO);
     }
 
     #[test]

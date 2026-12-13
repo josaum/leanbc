@@ -16,6 +16,7 @@ use lbc_vm::{CompileScratch, VmStats, WellKnown, WellKnownNames, compile_chunk};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 const LEAN_MAX_CTOR_TAG: u8 = 243;
 const LEAN_ARRAY_TAG: u8 = 246;
@@ -66,6 +67,10 @@ pub struct StreamSummary {
     pub private_parts_streamed: usize,
     pub decls_compiled: usize,
     pub decls_verified: usize,
+    /// Proofs deferred while their referenced declarations are scheduled.
+    pub proofs_deferred: usize,
+    /// Kernel attempts interrupted by an unseen forward reference.
+    pub forward_retries: usize,
     /// Persistent `PermArena` expression nodes surviving after apoptosis.
     pub expr_nodes: usize,
     /// Peak transient `ScratchArena` expression nodes across any single declaration.
@@ -84,8 +89,68 @@ pub struct DeclProfileEvent<'a> {
     pub const_id: ConstId,
     pub decl: &'a ConstantInfo,
     pub vm_steps: u64,
+    /// Subset of vm_steps executed with suspended arguments.
+    pub lazy_steps: u64,
+    /// Subset of lazy_steps that resumed ordinary evaluation.
+    pub lazy_fallback_steps: u64,
+    /// Kernel and VM normalization requests, including fast paths.
     pub whnf_calls: u64,
+    pub bytecode_calls: u64,
+    /// Raw table reads. A request may touch both tiers or use neither.
+    pub cache_lookups: u64,
+    /// Logical cache outcomes, including VM continuations.
+    pub whnf_hits: u64,
+    pub whnf_misses: u64,
+    /// Scratch nodes across all attempts, including deferred proof decodes.
+    pub scratch_exprs: u64,
+    /// Kernel attempts, excluding scheduling passes that only decoded the body.
+    pub attempts: u32,
+    /// Verification only, excluding decoding, analysis, and the observer.
+    pub verify_time: Duration,
     pub result: Result<(), &'a KernelError>,
+}
+
+// Retain counters only for interrupted declarations, never their scratch IDs.
+// A dependency's work belongs to its own event, even during a nested retry.
+#[derive(Default, Clone, Copy)]
+struct DeclWork {
+    vm_steps: u64,
+    lazy_steps: u64,
+    lazy_fallback_steps: u64,
+    whnf_calls: u64,
+    bytecode_calls: u64,
+    cache_lookups: u64,
+    whnf_hits: u64,
+    whnf_misses: u64,
+    scratch_exprs: u64,
+    attempts: u32,
+    verify_time: Duration,
+}
+
+impl DeclWork {
+    fn event<'a>(
+        self,
+        const_id: ConstId,
+        decl: &'a ConstantInfo,
+        result: Result<(), &'a KernelError>,
+    ) -> DeclProfileEvent<'a> {
+        DeclProfileEvent {
+            const_id,
+            decl,
+            vm_steps: self.vm_steps,
+            lazy_steps: self.lazy_steps,
+            lazy_fallback_steps: self.lazy_fallback_steps,
+            whnf_calls: self.whnf_calls,
+            bytecode_calls: self.bytecode_calls,
+            cache_lookups: self.cache_lookups,
+            whnf_hits: self.whnf_hits,
+            whnf_misses: self.whnf_misses,
+            scratch_exprs: self.scratch_exprs,
+            attempts: self.attempts,
+            verify_time: self.verify_time,
+            result,
+        }
+    }
 }
 
 type ProfileObserver<'cb> = (&'cb mut dyn FnMut(&Arena, &WellKnown, DeclProfileEvent<'_>), bool);
@@ -596,6 +661,7 @@ impl OleanStreamSession {
             name_id: NameId,
             const_id: ConstId,
             is_new: bool,
+            seen_private: bool,
         }
 
         let mut batch: Vec<SlotEntry> = Vec::with_capacity(pub_consts.len() + priv_consts.len());
@@ -603,64 +669,40 @@ impl OleanStreamSession {
             GenMap::with_capacity((pub_consts.len() + priv_consts.len() + 16) * 2);
         let mut new_count = 0usize;
 
-        for &cv in &pub_consts {
-            let (ci_loc, ci_hdr) = view.expect_obj(cv, "ConstantInfo")?;
-            let inner = view.ctor_obj(ci_loc, 0)?;
-            let (vloc, _) = view.expect_obj(inner, "ConstantInfo.*Val")?;
-            let cval_val = view.ctor_obj(vloc, 0)?;
-            let (cv_loc, _) = view.expect_obj(cval_val, "ConstantVal")?;
-            let nid = self.intern_name_direct(&view, view.ctor_obj(cv_loc, 0)?)?;
+        // Detect duplicates within each layer before publishing any slots.
+        // A private body may refine a public stub exactly once.
+        for (private, constants) in [(false, &pub_consts), (true, &priv_consts)] {
+            for &cv in constants {
+                let (ci_loc, ci_hdr) = view.expect_obj(cv, "ConstantInfo")?;
+                let inner = view.ctor_obj(ci_loc, 0)?;
+                let (vloc, _) = view.expect_obj(inner, "ConstantInfo.*Val")?;
+                let cval_val = view.ctor_obj(vloc, 0)?;
+                let (cv_loc, _) = view.expect_obj(cval_val, "ConstantVal")?;
+                let nid = self.intern_name_direct(&view, view.ctor_obj(cv_loc, 0)?)?;
 
-            if let Some(bidx) = local_slot.get(nid) {
-                batch[bidx as usize].ci_val = cv;
-                batch[bidx as usize].ci_tag = ci_hdr.m_tag;
-            } else {
-                let (cid, is_new) = match self.name_to_const.get(nid) {
-                    Some(existing) => (existing, false),
-                    None => {
-                        let cid = ConstId((self.decls.len() + new_count) as u32);
-                        new_count += 1;
-                        self.name_to_const.insert(nid, cid);
-                        (cid, true)
+                if let Some(bidx) = local_slot.get(nid) {
+                    let slot = &mut batch[bidx as usize];
+                    if !private || slot.seen_private {
+                        return Err(
+                            OleanError::DuplicateDeclaration(self.arena.format_name(nid)).into(),
+                        );
                     }
-                };
-                local_slot.insert(nid, batch.len() as u32);
-                batch.push(SlotEntry {
-                    ci_val: cv,
-                    ci_tag: ci_hdr.m_tag,
-                    name_id: nid,
-                    const_id: cid,
-                    is_new,
-                });
-            }
-        }
-
-        for &cv in &priv_consts {
-            let (ci_loc, ci_hdr) = view.expect_obj(cv, "ConstantInfo")?;
-            let inner = view.ctor_obj(ci_loc, 0)?;
-            let (vloc, _) = view.expect_obj(inner, "ConstantInfo.*Val")?;
-            let cval_val = view.ctor_obj(vloc, 0)?;
-            let (cv_loc, _) = view.expect_obj(cval_val, "ConstantVal")?;
-            let nid = self.intern_name_direct(&view, view.ctor_obj(cv_loc, 0)?)?;
-
-            if let Some(bidx) = local_slot.get(nid) {
-                let prev_tag = batch[bidx as usize].ci_tag;
-                // `.olean.private` upgrades public `Axiom` (`0`) / `Opaque` (`3`) stubs into
-                // their real `Def` (`1`), `Thm` (`2`), or `Opaque` (`3`) bodies.
-                let replace = ci_hdr.m_tag == 1
-                    || ci_hdr.m_tag == 2
-                    || ((prev_tag == 0 || prev_tag == 3) && ci_hdr.m_tag == 3);
-                if replace {
-                    batch[bidx as usize].ci_val = cv;
-                    batch[bidx as usize].ci_tag = ci_hdr.m_tag;
+                    slot.seen_private = true;
+                    // Def/Thm bodies replace public stubs. Opaque bodies only
+                    // replace a public Axiom or Opaque.
+                    if matches!(ci_hdr.m_tag, 1 | 2)
+                        || (matches!(slot.ci_tag, 0 | 3) && ci_hdr.m_tag == 3)
+                    {
+                        slot.ci_val = cv;
+                        slot.ci_tag = ci_hdr.m_tag;
+                    }
+                    continue;
                 }
-            } else {
                 let (cid, is_new) = match self.name_to_const.get(nid) {
                     Some(existing) => (existing, false),
                     None => {
                         let cid = ConstId((self.decls.len() + new_count) as u32);
                         new_count += 1;
-                        self.name_to_const.insert(nid, cid);
                         (cid, true)
                     }
                 };
@@ -671,6 +713,7 @@ impl OleanStreamSession {
                     name_id: nid,
                     const_id: cid,
                     is_new,
+                    seen_private: private,
                 });
             }
         }
@@ -680,6 +723,7 @@ impl OleanStreamSession {
         self.decls.reserve(new_count);
         for entry in &batch {
             if entry.is_new {
+                self.name_to_const.insert(entry.name_id, entry.const_id);
                 debug_assert_eq!(self.decls.len(), entry.const_id.0 as usize);
                 self.decls.push(ConstantInfo::Axiom(AxiomVal {
                     header: ConstantHeader {
@@ -724,6 +768,14 @@ impl OleanStreamSession {
             for entry in &batch {
                 let idx = entry.const_id.0 as usize;
                 let d = &self.decls[idx];
+                if phase == 0 && self.verify_enabled {
+                    lbc_kernel::inductive::check_rec_slot(
+                        &self.arena,
+                        &self.decls,
+                        &self.name_to_const,
+                        d,
+                    )?;
+                }
                 let matches_phase = match phase {
                     0 => matches!(d, ConstantInfo::Induct(_) | ConstantInfo::Quot(_)),
                     1 => matches!(d, ConstantInfo::Ctor(_)),
@@ -815,13 +867,15 @@ impl OleanStreamSession {
                             cb(
                                 &self.arena,
                                 &self.wk,
-                                DeclProfileEvent {
-                                    const_id: entry.const_id,
-                                    decl: &self.decls[idx],
-                                    vm_steps: 0,
-                                    whnf_calls: 0,
-                                    result: Ok(()),
-                                },
+                                DeclWork {
+                                    scratch_exprs: self.arena.scratch_exprs.len() as u64,
+                                    ..Default::default()
+                                }
+                                .event(
+                                    entry.const_id,
+                                    &self.decls[idx],
+                                    Ok(()),
+                                ),
                             );
                         }
                         match &mut self.decls[idx] {
@@ -852,13 +906,15 @@ impl OleanStreamSession {
                             cb(
                                 &self.arena,
                                 &self.wk,
-                                DeclProfileEvent {
-                                    const_id: entry.const_id,
-                                    decl: &self.decls[idx],
-                                    vm_steps: 0,
-                                    whnf_calls: 0,
-                                    result: Ok(()),
-                                },
+                                DeclWork {
+                                    scratch_exprs: self.arena.scratch_exprs.len() as u64,
+                                    ..Default::default()
+                                }
+                                .event(
+                                    entry.const_id,
+                                    &self.decls[idx],
+                                    Ok(()),
+                                ),
                             );
                         }
                     }
@@ -880,6 +936,8 @@ impl OleanStreamSession {
             });
 
             let mut stack: Vec<usize> = Vec::with_capacity(64);
+            let mut pending = Vec::new();
+            let mut interrupted = HashMap::<usize, DeclWork>::new();
             for root_idx in order {
                 if self.verify_state[root_idx] == 2 {
                     continue;
@@ -890,11 +948,11 @@ impl OleanStreamSession {
                         stack.pop();
                         continue;
                     }
+                    let first_visit = self.verify_state[idx] == 0;
                     self.verify_state[idx] = 1;
                     let cid = ConstId(idx as u32);
 
-                    let mut prev_scratch = None;
-                    let has_deferred = if let Some(val_ptr) = batch_deferred.get(cid) {
+                    let prev_scratch = if let Some(val_ptr) = batch_deferred.get(cid) {
                         self.lp_pos.clear();
                         for (i, &lpn) in self.decls[idx].header().level_params.iter().enumerate() {
                             self.lp_pos.push((lpn, i as u16));
@@ -921,18 +979,37 @@ impl OleanStreamSession {
                             ConstantInfo::Opaque(v) => v.value = body_eid,
                             _ => {}
                         }
-                        prev_scratch = Some(ps);
-                        true
+                        Some(ps)
                     } else {
-                        false
+                        None
                     };
 
-                    let steps_before = self.scratch.vm_stats.bytecode_steps
-                        + self.scratch.vm_stats.rec_reductions
-                        + self.scratch.vm_stats.proj_reductions
-                        + self.scratch.vm_stats.quot_reductions
-                        + self.scratch.vm_stats.nat_fast_ops;
-                    let calls_before = self.scratch.vm_stats.bytecode_calls;
+                    if first_visit {
+                        self.scratch.collect_pending_refs(
+                            &self.arena,
+                            &self.decls[idx],
+                            &self.verify_state,
+                            &mut pending,
+                        );
+                        if !pending.is_empty() {
+                            // Siblings remain unseen until popped. Never retain a scratch
+                            // proof while verifying another declaration.
+                            stack.extend(pending.drain(..).rev());
+                            if let Some(ps) = prev_scratch {
+                                self.summary.proofs_deferred += 1;
+                                if observer.is_some() {
+                                    interrupted.entry(idx).or_default().scratch_exprs +=
+                                        self.arena.scratch_exprs.len() as u64;
+                                }
+                                self.release_body(idx, ps);
+                                finish_decl(&mut self.arena, &mut self.scratch);
+                            }
+                            continue;
+                        }
+                    }
+
+                    let before = self.scratch.vm_stats;
+                    let start = observer.as_ref().map(|_| Instant::now());
                     let vres = verify_decl_in_scratch(
                         &mut self.arena,
                         &self.decls,
@@ -944,17 +1021,26 @@ impl OleanStreamSession {
                         idx,
                         self.opts,
                     );
-                    let cur_steps = self.scratch.vm_stats.bytecode_steps
-                        + self.scratch.vm_stats.rec_reductions
-                        + self.scratch.vm_stats.proj_reductions
-                        + self.scratch.vm_stats.quot_reductions
-                        + self.scratch.vm_stats.nat_fast_ops;
-                    let vm_steps = cur_steps.saturating_sub(steps_before);
-                    let whnf_calls = self
-                        .scratch
-                        .vm_stats
-                        .bytecode_calls
-                        .saturating_sub(calls_before);
+                    let work = start.map(|t| {
+                        let elapsed = t.elapsed();
+                        let mut work = interrupted.remove(&idx).unwrap_or_default();
+                        let after = self.scratch.vm_stats;
+                        // finish_decl drains the current cache window.
+                        let caches = &self.scratch.vm_caches;
+                        work.vm_steps += after.steps() - before.steps();
+                        work.lazy_steps += after.lazy_steps - before.lazy_steps;
+                        work.lazy_fallback_steps +=
+                            after.lazy_fallback_steps - before.lazy_fallback_steps;
+                        work.whnf_calls += after.whnf_calls - before.whnf_calls;
+                        work.bytecode_calls += after.bytecode_calls - before.bytecode_calls;
+                        work.cache_lookups += caches.win_lookups;
+                        work.whnf_hits += caches.win_perm_hits + caches.win_scratch_hits;
+                        work.whnf_misses += caches.win_misses;
+                        work.scratch_exprs += self.arena.scratch_exprs.len() as u64;
+                        work.attempts += 1;
+                        work.verify_time += elapsed;
+                        work
+                    });
 
                     match vres {
                         Ok(()) => {
@@ -976,28 +1062,15 @@ impl OleanStreamSession {
                                     &self.decls[idx],
                                 );
                             }
-                            if let Some((cb, _)) = observer.as_mut() {
+                            if let (Some((cb, _)), Some(work)) = (observer.as_mut(), work) {
                                 cb(
                                     &self.arena,
                                     &self.wk,
-                                    DeclProfileEvent {
-                                        const_id: cid,
-                                        decl: &self.decls[idx],
-                                        vm_steps,
-                                        whnf_calls,
-                                        result: Ok(()),
-                                    },
+                                    work.event(cid, &self.decls[idx], Ok(())),
                                 );
                             }
-                            if has_deferred {
-                                match &mut self.decls[idx] {
-                                    ConstantInfo::Thm(v) => v.value = dummy_sort,
-                                    ConstantInfo::Opaque(v) => v.value = dummy_sort,
-                                    _ => {}
-                                }
-                                if let Some(ps) = prev_scratch {
-                                    self.arena.set_scratch_mode(ps);
-                                }
+                            if let Some(ps) = prev_scratch {
+                                self.release_body(idx, ps);
                             }
                             finish_decl(&mut self.arena, &mut self.scratch);
                             stack.pop();
@@ -1011,30 +1084,20 @@ impl OleanStreamSession {
                                 _ => false,
                             };
                             let mut swallow_err = false;
-                            if !is_retryable_forward
-                                && let Some((cb, cont)) = observer.as_mut() {
+                            if let (Some((cb, cont)), Some(work)) = (observer.as_mut(), work) {
+                                if is_retryable_forward {
+                                    interrupted.insert(idx, work);
+                                } else {
                                     cb(
                                         &self.arena,
                                         &self.wk,
-                                        DeclProfileEvent {
-                                            const_id: cid,
-                                            decl: &self.decls[idx],
-                                            vm_steps,
-                                            whnf_calls,
-                                            result: Err(&e),
-                                        },
+                                        work.event(cid, &self.decls[idx], Err(&e)),
                                     );
                                     swallow_err = *cont;
                                 }
-                            if has_deferred {
-                                match &mut self.decls[idx] {
-                                    ConstantInfo::Thm(v) => v.value = dummy_sort,
-                                    ConstantInfo::Opaque(v) => v.value = dummy_sort,
-                                    _ => {}
-                                }
-                                if let Some(ps) = prev_scratch {
-                                    self.arena.set_scratch_mode(ps);
-                                }
+                            }
+                            if let Some(ps) = prev_scratch {
+                                self.release_body(idx, ps);
                             }
                             finish_decl(&mut self.arena, &mut self.scratch);
                             if swallow_err {
@@ -1046,6 +1109,7 @@ impl OleanStreamSession {
                                     KernelError::ForwardOrSelfRef { target, .. } => {
                                         let tidx = target.0 as usize;
                                         if tidx < self.decls.len() && self.verify_state[tidx] == 0 {
+                                            self.summary.forward_retries += 1;
                                             stack.push(tidx);
                                         } else {
                                             return Err(StreamError::Kernel(
@@ -1352,6 +1416,15 @@ impl OleanStreamSession {
     }
 
     #[inline]
+    fn release_body(&mut self, idx: usize, prev_scratch: bool) {
+        match &mut self.decls[idx] {
+            ConstantInfo::Thm(v) => v.value = self.dummy_sort,
+            ConstantInfo::Opaque(v) => v.value = self.dummy_sort,
+            _ => {}
+        }
+        self.arena.set_scratch_mode(prev_scratch);
+    }
+
     fn resolve_const_id(&mut self, nid: NameId) -> ConstId {
         if let Some(cid) = self.name_to_const.get(nid) {
             return cid;
@@ -1396,12 +1469,13 @@ impl OleanStreamSession {
                     2 => {
                         let u = self.decode_level_direct(view, view.ctor_obj(loc, 0)?)?;
                         let v = self.decode_level_direct(view, view.ctor_obj(loc, 1)?)?;
-                        self.arena.lvl_max(u, v)
+                        // Preserve the serialized level tree for Lean's offset-sensitive normalization.
+                        self.arena.intern_level(LevelNode::Max(u, v))
                     }
                     3 => {
                         let u = self.decode_level_direct(view, view.ctor_obj(loc, 0)?)?;
                         let v = self.decode_level_direct(view, view.ctor_obj(loc, 1)?)?;
-                        self.arena.lvl_imax(u, v)
+                        self.arena.intern_level(LevelNode::IMax(u, v))
                     }
                     4 | 5 => {
                         let nid = self.intern_name_direct(view, view.ctor_obj(loc, 0)?)?;
@@ -1865,78 +1939,483 @@ mod tests {
         handle.join().unwrap();
     }
 
+    // Decoding the live Init graph needs the same debug stack as the
+    // other toolchain-backed integration tests in this module.
+    fn with_lean_stack(check: impl FnOnce() + Send + 'static) {
+        std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(check)
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    fn with_prelude(check: impl FnOnce(&mut OleanStreamSession) + Send + 'static) {
+        let paths = default_lean_search_paths();
+        let Some(prelude) = paths
+            .iter()
+            .map(|p| p.join("Init/Prelude.olean"))
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        with_lean_stack(move || {
+            let mut sess = OleanStreamSession::default();
+            sess.stream_module_graph(&prelude, &paths).unwrap();
+            check(&mut sess);
+        });
+    }
+
+    #[test]
+    fn case_comparison_respects_branch_selection_and_shared_fuel() {
+        with_prelude(|sess| {
+            let and = sess.const_id_by_name("Bool.and").unwrap();
+            let or = sess.const_id_by_name("Bool.or").unwrap();
+            let bool_ty = sess.const_id_by_name("Bool").unwrap();
+            let yes = sess.const_id_by_name("Bool.true").unwrap();
+            let no = sess.const_id_by_name("Bool.false").unwrap();
+            let id = sess.const_id_by_name("id").unwrap();
+            let a = &mut sess.arena;
+            let one = a.lvl_succ(a.lvl_zero());
+            let bool_ty = a.mk_const(bool_ty, &[]);
+            let yes = a.mk_const(yes, &[]);
+            let no = a.mk_const(no, &[]);
+            let id = a.mk_const(id, &[one]);
+            let alias = a.mk_app(id, bool_ty);
+            let wrapped_no = a.mk_app(alias, no);
+            let slow_yes = (0..400).fold(yes, |e, _| a.mk_app(alias, e));
+
+            for compiled in [true, false] {
+                if !compiled {
+                    for op in [and, or] {
+                        let decl = &mut sess.decls[op.0 as usize];
+                        let ConstantInfo::Def(def) = decl else {
+                            panic!("expected definition")
+                        };
+                        def.code = CodeOffset::NONE;
+                        sess.meta
+                            .set(op, ConstMetaTable::pack_decl(decl, sess.wk.tag_for(op)));
+                    }
+                }
+                for (op, discard, select) in [(and, no, yes), (or, yes, no)] {
+                    let op = a.mk_const(op, &[]);
+                    let skip = a.mk_app(op, discard);
+                    let left = a.mk_app(skip, slow_yes);
+                    let right = a.mk_app(skip, no);
+                    let nested_l = a.mk_app(op, left);
+                    let nested_r = a.mk_app(op, right);
+                    let outer_l = a.mk_app(nested_l, no);
+                    let outer_r = a.mk_app(nested_r, slow_yes);
+                    let take = a.mk_app(op, select);
+                    let taken_l = a.mk_app(take, slow_yes);
+                    let taken_r = a.mk_app(take, no);
+                    let shared = a.mk_app(op, slow_yes);
+                    let same_l = a.mk_app(shared, no);
+                    let same_r = a.mk_app(shared, wrapped_no);
+
+                    let mut compare = |t, s, fuel_per_decl| {
+                        let mut scratch = KernelScratch::new();
+                        let mut tc = lbc_kernel::TypeChecker::new(
+                            a,
+                            &sess.decls,
+                            &sess.meta,
+                            &sess.code.words,
+                            &sess.wk,
+                            &mut scratch,
+                            VerifyOptions {
+                                fuel_per_decl,
+                                ..sess.opts
+                            },
+                        );
+                        tc.is_def_eq(t, s)
+                    };
+                    // The discarded argument alone would exhaust this budget.
+                    assert!(matches!(
+                        compare(slow_yes, no, 512),
+                        Err(KernelError::Vm {
+                            err: lbc_vm::VmError::OutOfFuel,
+                            ..
+                        })
+                    ));
+                    assert_eq!(compare(left, right, 512), Ok(true));
+                    assert_eq!(compare(outer_r, outer_l, 512), Ok(true));
+                    // The probe must leave enough fuel to compare by congruence.
+                    assert_eq!(compare(same_l, same_r, 512), Ok(true));
+                    assert_eq!(compare(same_l, same_r, 100), Ok(true));
+                    assert!(matches!(
+                        compare(taken_l, taken_r, 512),
+                        Err(KernelError::Vm {
+                            err: lbc_vm::VmError::OutOfFuel,
+                            ..
+                        })
+                    ));
+                    assert_eq!(compare(taken_l, taken_r, 100_000), Ok(false));
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn suspended_projection_keeps_the_chosen_field_at_the_requested_transparency() {
+        with_prelude(|sess| {
+            let prod_id = sess.const_id_by_name("Prod").unwrap();
+            let ctor = sess.const_id_by_name("Prod.mk").unwrap();
+            let id = sess.const_id_by_name("id").unwrap();
+            let a = &mut sess.arena;
+            let zero = a.lvl_zero();
+            let one = a.lvl_succ(zero);
+            let nat = a.mk_const(sess.wk.nat.unwrap(), &[]);
+            let add = a.mk_const(sess.wk.nat_add.unwrap(), &[]);
+            let five = a.mk_lit_nat(BigNat::from_u64(5));
+            let ten = a.mk_lit_nat(BigNat::from_u64(10));
+            let sum = [five, five].into_iter().fold(add, |f, x| a.mk_app(f, x));
+            let prod = a.mk_const(prod_id, &[zero, zero]);
+            let ty = [nat, nat].into_iter().fold(prod, |f, x| a.mk_app(f, x));
+            let mk = a.mk_const(ctor, &[zero, zero]);
+            let pair = [nat, nat, sum, five]
+                .into_iter()
+                .fold(mk, |f, x| a.mk_app(f, x));
+            let id = a.mk_const(id, &[one]);
+            let closed = [ty, pair].into_iter().fold(id, |f, x| a.mk_app(f, x));
+            let fst = a.mk_proj(prod_id, 0, closed);
+            let snd = a.mk_proj(prod_id, 1, closed);
+            let empty = lbc_vm::CertifiedRewriteTable::new();
+            for lazy in [true, false] {
+                let mut caches = lbc_vm::VmCaches::new();
+                let mut vm = lbc_vm::Vm::new(
+                    &sess.decls,
+                    &sess.meta,
+                    &sess.code.words,
+                    &sess.wk,
+                    &mut caches,
+                    lbc_vm::VmConfig { fuel: 1000 },
+                );
+                // An installed rewrite table always uses the ordinary VM.
+                if !lazy {
+                    vm.rewrites = Some(&empty);
+                }
+                assert_eq!(vm.whnf_core(a, fst), Ok(sum));
+                assert_eq!(vm.whnf(a, fst), Ok(ten));
+                assert_eq!(vm.whnf(a, snd), Ok(five));
+                assert_eq!(vm.stats.lazy_steps > 0, lazy);
+            }
+            let mut caches = lbc_vm::VmCaches::new();
+            let mut vm = lbc_vm::Vm::new(
+                &sess.decls,
+                &sess.meta,
+                &sess.code.words,
+                &sess.wk,
+                &mut caches,
+                lbc_vm::VmConfig { fuel: 2 },
+            );
+            assert_eq!(vm.whnf(a, fst), Err(lbc_vm::VmError::OutOfFuel));
+            assert_eq!(vm.fuel, 0);
+            assert!(vm.caches.probe_whnf_cache(a, fst, true).is_none());
+        });
+    }
+
+    #[test]
+    fn suspended_recursor_preserves_extra_arguments_and_exact_cache_prefix() {
+        with_prelude(|sess| {
+            let fst_id = sess.const_id_by_name("Prod.fst").unwrap();
+            let ctor = sess.const_id_by_name("Prod.mk").unwrap();
+            let rec_id = sess.const_id_by_name("Nat.rec").unwrap();
+            let a = &mut sess.arena;
+            let u = a.lvl_zero();
+            let v = a.lvl_succ(u);
+            let nat = a.mk_const(sess.wk.nat.unwrap(), &[]);
+            let add = a.mk_const(sess.wk.nat_add.unwrap(), &[]);
+            let rec = a.mk_const(rec_id, &[v]);
+            let fst = a.mk_const(fst_id, &[u, u]);
+            let mk = a.mk_const(ctor, &[u, u]);
+            let n = a.mk_name_path("n");
+            let bi = BinderInfo::Default;
+            let var = a.mk_bvar(0);
+            let outer = a.mk_bvar(1);
+            let zero = a.mk_lit_nat(BigNat::ZERO);
+            let fun_ty = a.mk_pi(n, nat, nat, bi);
+            let motive = a.mk_lam(n, nat, nat, bi);
+            let keep_index = a.mk_lam(n, nat, outer, bi);
+            let step = a.mk_lam(n, nat, keep_index, bi);
+            let empty = lbc_vm::CertifiedRewriteTable::new();
+            for lazy in [true, false] {
+                let mut caches = lbc_vm::VmCaches::new();
+                let mut vm = lbc_vm::Vm::new(
+                    &sess.decls,
+                    &sess.meta,
+                    &sess.code.words,
+                    &sess.wk,
+                    &mut caches,
+                    lbc_vm::VmConfig { fuel: 100_000 },
+                );
+                if !lazy {
+                    vm.rewrites = Some(&empty);
+                }
+                for first in [7, 9] {
+                    let base = a.mk_lit_nat(BigNat::from_u64(first));
+                    let body = [motive, base, step, var]
+                        .into_iter()
+                        .fold(rec, |f, x| a.mk_app(f, x));
+                    let fun = a.mk_lam(n, nat, body, bi);
+                    let pair = [fun_ty, nat, fun, zero]
+                        .into_iter()
+                        .fold(mk, |f, x| a.mk_app(f, x));
+                    let prefix = [fun_ty, nat, pair]
+                        .into_iter()
+                        .fold(fst, |f, x| a.mk_app(f, x));
+                    for i in 0..6 {
+                        let index = a.mk_lit_nat(BigNat::from_u64(i));
+                        let alias = a.mk_let(n, nat, index, var, false);
+                        let call = a.mk_app(prefix, alias);
+                        let sum = [call, zero].into_iter().fold(add, |f, x| a.mk_app(f, x));
+                        let expected = if i == 0 {
+                            base
+                        } else {
+                            a.mk_lit_nat(BigNat::from_u64(i - 1))
+                        };
+                        assert_eq!(vm.whnf(a, sum), Ok(expected));
+                        if lazy {
+                            let normalized = a.mk_app(prefix, index);
+                            assert_eq!(
+                                vm.caches.probe_whnf_cache(a, normalized, true),
+                                Some(expected)
+                            );
+                            assert_eq!(vm.whnf_core(a, normalized), Ok(normalized));
+                        }
+                    }
+                }
+                assert_eq!(vm.stats.lazy_steps > 0, lazy);
+            }
+        });
+    }
+
+    #[test]
+    fn recursor_cache_uses_the_normalized_index_and_the_exact_branches() {
+        with_prelude(|sess| {
+            let rec_id = sess.const_id_by_name("Nat.rec").unwrap();
+            let a = &mut sess.arena;
+            let zero = a.lvl_zero();
+            let one = a.lvl_succ(zero);
+            let nat = a.mk_const(sess.wk.nat.unwrap(), &[]);
+            let n = a.mk_name_path("n");
+            let rec = a.mk_const(rec_id, &[one]);
+            let motive = a.mk_lam(n, nat, nat, BinderInfo::Default);
+            let var = a.mk_bvar(0);
+            let ih = a.mk_lam(n, nat, var, BinderInfo::Default);
+            let step = a.mk_lam(n, nat, ih, BinderInfo::Default);
+            let z = a.mk_lit_nat(BigNat::ZERO);
+            let alias = a.mk_let(n, nat, z, var, false);
+            let seven = a.mk_lit_nat(BigNat::from_u64(7));
+            let eight = a.mk_lit_nat(BigNat::from_u64(8));
+            let mut caches = lbc_vm::VmCaches::new();
+            let mut vm = lbc_vm::Vm::new(
+                &sess.decls,
+                &sess.meta,
+                &sess.code.words,
+                &sess.wk,
+                &mut caches,
+                lbc_vm::VmConfig { fuel: 1000 },
+            );
+            for (base, index, reductions) in [(seven, alias, 1), (seven, z, 1), (eight, alias, 2)] {
+                let call = [motive, base, step, index]
+                    .into_iter()
+                    .fold(rec, |f, x| a.mk_app(f, x));
+                assert_eq!(vm.whnf(a, call), Ok(base));
+                assert_eq!(vm.stats.rec_reductions, reductions);
+            }
+        });
+    }
+
+    #[test]
+    fn nested_arithmetic_keeps_only_the_result_until_an_operand_is_reused() {
+        with_prelude(|sess| {
+            let a = &mut sess.arena;
+            let add = a.mk_const(sess.wk.nat_add.unwrap(), &[]);
+            let big = BigNat::ONE.shl_usize(130);
+            let x = a.mk_lit_nat(big.clone());
+            let one = a.mk_lit_nat(BigNat::ONE);
+            let f = a.mk_app(add, x);
+            let inner = a.mk_app(f, one);
+            let plus = a.mk_app(add, inner);
+            let start = a.big_nats.len();
+            let mut caches = lbc_vm::VmCaches::new();
+            let mut vm = lbc_vm::Vm::new(
+                &sess.decls,
+                &sess.meta,
+                &sess.code.words,
+                &sess.wk,
+                &mut caches,
+                lbc_vm::VmConfig { fuel: 1000 },
+            );
+            for (arg, retained) in [(2, 1), (3, 3), (4, 4)] {
+                let literal = a.mk_lit_nat(BigNat::from_u64(arg));
+                let sum = a.mk_app(plus, literal);
+                let result = vm.whnf(a, sum).unwrap();
+                assert_eq!(a.big_nats.len(), start + retained);
+                assert_eq!(result, a.mk_lit_nat(big.add(&BigNat::from_u64(arg + 1))));
+            }
+        });
+    }
+
+    #[test]
+    fn nested_large_operands_reuse_numbers_but_top_level_results_are_literals() {
+        with_prelude(|sess| {
+            let a = &mut sess.arena;
+            let add = a.mk_const(sess.wk.nat_add.unwrap(), &[]);
+            let big = BigNat::ONE.shl_usize(4096);
+            let x = a.mk_lit_nat(big.clone());
+            let one = a.mk_lit_nat(BigNat::ONE);
+            let f = a.mk_app(add, x);
+            let inner = a.mk_app(f, one);
+            let plus = a.mk_app(add, inner);
+            let start = a.big_nats.len();
+            let mut caches = lbc_vm::VmCaches::new();
+            let mut vm = lbc_vm::Vm::new(
+                &sess.decls,
+                &sess.meta,
+                &sess.code.words,
+                &sess.wk,
+                &mut caches,
+                lbc_vm::VmConfig { fuel: 1000 },
+            );
+            for arg in 2..=4 {
+                let literal = a.mk_lit_nat(BigNat::from_u64(arg));
+                let sum = a.mk_app(plus, literal);
+                let result = vm.whnf(a, sum).unwrap();
+                assert_eq!(result, a.mk_lit_nat(big.add(&BigNat::from_u64(arg + 1))));
+            }
+            assert_eq!(a.big_nats.len(), start + 3);
+            assert_eq!(vm.stats.nat_fast_ops, 4);
+            assert_eq!(vm.whnf_core(a, inner).unwrap(), inner);
+            let result = vm.whnf(a, inner).unwrap();
+            assert_eq!(result, a.mk_lit_nat(big.succ()));
+            assert_eq!(a.big_nats.len(), start + 4);
+        });
+    }
+
+    #[test]
+    fn profile_accounts_for_forward_retries_once_and_retains_no_live_proofs() {
+        let paths = default_lean_search_paths();
+        let Some(prelude) = paths
+            .iter()
+            .map(|p| p.join("Init/Prelude.olean"))
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        with_lean_stack(move || {
+            let mut sess = OleanStreamSession::default();
+            let mut ids = HashSet::new();
+            let mut totals = DeclWork::default();
+            let summary = sess
+                .stream_module_graph_profile(&prelude, &paths, false, |a, _, ev| {
+                    ev.result.unwrap();
+                    assert!(ids.insert(ev.const_id));
+                    assert!(ev.scratch_exprs >= a.scratch_exprs.len() as u64);
+                    assert!(ev.cache_lookups >= ev.whnf_hits + ev.whnf_misses);
+                    totals.scratch_exprs += ev.scratch_exprs;
+                    totals.vm_steps += ev.vm_steps;
+                    assert!(ev.lazy_steps <= ev.vm_steps);
+                    totals.lazy_steps += ev.lazy_steps;
+                    assert!(ev.lazy_fallback_steps <= ev.lazy_steps);
+                    totals.lazy_fallback_steps += ev.lazy_fallback_steps;
+                    totals.whnf_calls += ev.whnf_calls;
+                    totals.bytecode_calls += ev.bytecode_calls;
+                    totals.cache_lookups += ev.cache_lookups;
+                    totals.whnf_misses += ev.whnf_misses;
+                    totals.whnf_hits += ev.whnf_hits;
+                    totals.attempts += ev.attempts;
+                })
+                .unwrap();
+            assert_eq!(ids.len(), summary.decls_verified);
+            assert!(summary.proofs_deferred > 0);
+            assert_eq!(
+                totals.attempts as usize,
+                summary.decls_verified + summary.forward_retries
+            );
+            assert_eq!(totals.scratch_exprs, summary.total_exprs_pruned);
+            assert_eq!(totals.vm_steps, summary.vm_stats.steps());
+            assert_eq!(totals.lazy_steps, summary.vm_stats.lazy_steps);
+            assert_eq!(totals.lazy_fallback_steps, summary.vm_stats.lazy_fallback_steps);
+            assert_eq!(totals.whnf_calls, summary.vm_stats.whnf_calls);
+            assert_eq!(totals.bytecode_calls, summary.vm_stats.bytecode_calls);
+            assert_ne!(totals.whnf_calls, totals.bytecode_calls);
+            assert_eq!(totals.cache_lookups, summary.adaptive.cache_lookups);
+            assert_eq!(totals.whnf_misses, summary.adaptive.whnf_misses);
+            assert_eq!(
+                totals.whnf_hits,
+                summary.adaptive.perm_whnf_hits + summary.adaptive.scratch_whnf_hits
+            );
+            assert!(sess.arena.scratch_exprs.is_empty());
+        });
+    }
+
     #[test]
     fn private_opaque_upgrades_public_axiom_stub_without_taint() {
-        let handle = std::thread::Builder::new()
-            .stack_size(16 * 1024 * 1024)
-            .spawn(|| {
-                let paths = default_lean_search_paths();
-                let Some(defs) = paths
-                    .iter()
-                    .map(|p| p.join("Init/Data/String/Defs.olean"))
-                    .find(|p| p.exists())
-                else {
-                    return;
-                };
-                let mut sess = OleanStreamSession::new(VerifyOptions::default());
-                sess.verify_enabled = false;
-                sess.analyze_enabled = false;
-                sess.digest_enabled = true;
-                sess.stream_module_graph(&defs, &paths)
-                    .expect("stream Init/Data/String/Defs");
+        with_lean_stack(check_private_opaque);
+    }
 
-                let cid = sess
-                    .const_id_by_name("String.Internal.append")
-                    .expect("String.Internal.append must exist in Init.Data.String.Defs");
-                assert!(
-                    matches!(sess.decls[cid.0 as usize], ConstantInfo::Opaque(_)),
-                    "expected .olean.private to upgrade public Axiom stub to Opaque, got {:?}",
-                    sess.decls[cid.0 as usize]
-                );
-                let d = sess
-                    .corpus
-                    .get(cid)
-                    .expect("digest missing for String.Internal.append");
-                assert!(
-                    !d.taint.uses_custom_axiom(),
-                    "String.Internal.append must not be tainted as a custom axiom"
-                );
-            })
-            .unwrap();
-        handle.join().unwrap();
+    fn check_private_opaque() {
+        let paths = default_lean_search_paths();
+        let Some(defs) = paths
+            .iter()
+            .map(|p| p.join("Init/Data/String/Defs.olean"))
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        let mut sess = OleanStreamSession::new(VerifyOptions::default());
+        sess.verify_enabled = false;
+        sess.analyze_enabled = false;
+        sess.digest_enabled = true;
+        sess.stream_module_graph(&defs, &paths)
+            .expect("stream Init/Data/String/Defs");
+
+        let cid = sess
+            .const_id_by_name("String.Internal.append")
+            .expect("String.Internal.append must exist in Init.Data.String.Defs");
+        assert!(
+            matches!(sess.decls[cid.0 as usize], ConstantInfo::Opaque(_)),
+            "expected .olean.private to upgrade public Axiom stub to Opaque, got {:?}",
+            sess.decls[cid.0 as usize]
+        );
+        let d = sess
+            .corpus
+            .get(cid)
+            .expect("digest missing for String.Internal.append");
+        assert!(
+            !d.taint.uses_custom_axiom(),
+            "String.Internal.append must not be tainted as a custom axiom"
+        );
     }
 
     #[test]
     fn incremental_corpus_session_skips_already_verified_spine() {
-        let handle = std::thread::Builder::new()
-            .stack_size(16 * 1024 * 1024)
-            .spawn(|| {
-                let paths = default_lean_search_paths();
-                let Some(prelude) = paths
-                    .iter()
-                    .map(|p| p.join("Init/Prelude.olean"))
-                    .find(|p| p.exists())
-                else {
-                    return;
-                };
-                let mut sess = OleanStreamSession::new(VerifyOptions::default());
-                sess.digest_enabled = true;
-                let s1 = sess
-                    .stream_module_graph_incremental(&prelude, &paths)
-                    .expect("first incremental stream");
-                assert!(s1.modules_streamed >= 1 && s1.decls_verified > 100);
-                let first_consts = sess.last_module_consts.len();
+        let paths = default_lean_search_paths();
+        let Some(prelude) = paths
+            .iter()
+            .map(|p| p.join("Init/Prelude.olean"))
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        with_lean_stack(move || {
+            let mut sess = OleanStreamSession::new(VerifyOptions::default());
+            sess.digest_enabled = true;
+            let s1 = sess
+                .stream_module_graph_incremental(&prelude, &paths)
+                .expect("first incremental stream");
+            assert!(s1.modules_streamed >= 1 && s1.decls_verified > 100);
+            let first_consts = sess.last_module_consts.len();
 
-                // Second call on the same entry must skip 100% of already-verified modules in O(1).
-                let s2 = sess
-                    .stream_module_graph_incremental(&prelude, &paths)
-                    .expect("second incremental stream");
-                assert_eq!(s2.modules_streamed, s1.modules_streamed);
-                assert_eq!(s2.decls_verified, s1.decls_verified);
-                assert_eq!(sess.last_module_consts.len(), first_consts);
-            })
-            .unwrap();
-        handle.join().unwrap();
+            // Second call on the same entry must skip 100% of already-verified modules in O(1).
+            let s2 = sess
+                .stream_module_graph_incremental(&prelude, &paths)
+                .expect("second incremental stream");
+            assert_eq!(s2.modules_streamed, s1.modules_streamed);
+            assert_eq!(s2.decls_verified, s1.decls_verified);
+            assert_eq!(sess.last_module_consts.len(), first_consts);
+        });
     }
 
     #[test]

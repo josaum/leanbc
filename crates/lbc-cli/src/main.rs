@@ -14,7 +14,7 @@ fn usage() {
         "leanbc - 100% Streaming In-Memory Lean 4 Bytecode Compiler, Analyzer & Proof Checker\n\
          \n\
          USAGE:\n\
-           leanbc stream  <file.olean | -> [-q|--quiet] [--no-verify] [--no-analyze] [--lean-path <dir>]\n\
+           leanbc stream  <file.olean | -> [-q|--quiet] [--no-verify] [--no-analyze] [--lean-path <dir>] [--profile-jsonl <new-file>]\n\
            leanbc audit   <file.olean> [--skeleton <out.lean>] [--cone <ConstName>] [--axioms <ConstName>]... [-q|--quiet] [--lean-path <dir>]\n\
            leanbc corpus  <file.olean>... [--list <paths.txt>] [--jsonl <out.jsonl>] [--continue-on-error] [--no-verify] [-q|--quiet] [--lean-path <dir>]...\n\
            leanbc check   <file.lbc | file.olean> [-q|--quiet] [--no-imports] [--lean-path <dir>]\n\
@@ -326,6 +326,7 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
     let mut input: Option<String> = None;
     let mut quiet = false;
     let mut verify = true;
+    let mut profile = None;
     let mut analyze = true;
     let mut extra_paths: Vec<PathBuf> = Vec::new();
     let mut i = 0;
@@ -334,6 +335,10 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
             "-q" | "--quiet" => quiet = true,
             "--no-verify" => verify = false,
             "--no-analyze" => analyze = false,
+            "--profile-jsonl" => {
+                i += 1;
+                profile = Some(args.get(i).ok_or("missing file after --profile-jsonl")?);
+            }
             "--lean-path" => {
                 i += 1;
                 extra_paths.push(PathBuf::from(
@@ -351,7 +356,47 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
     sess.analyze_enabled = analyze;
 
     let t0 = Instant::now();
-    if inp == "-" {
+    if let Some(out) = profile {
+        if inp == "-" || !verify {
+            return Err("--profile-jsonl requires verification of an .olean file".into());
+        }
+        let path = PathBuf::from(&inp);
+        let search_paths = discover_search_paths(&path, extra_paths);
+        let file = std::fs::File::create_new(out).map_err(|e| format!("{out}: {e}"))?;
+        let mut writer = BufWriter::new(file);
+        let mut written = Ok(());
+        let verified = sess.stream_module_graph_profile(&path, &search_paths, false, |arena, _, ev| {
+            if written.is_ok() {
+                written = writeln!(
+                    writer,
+                    concat!(
+                        "{{\"const_id\":{},\"name\":{},\"ok\":{},\"verify_ns\":{},",
+                        "\"attempts\":{},\"scratch_exprs\":{},\"vm_steps\":{},\"lazy_steps\":{},",
+                        "\"lazy_fallback_steps\":{},\"bytecode_calls\":{},",
+                        "\"whnf_calls\":{},\"cache_lookups\":{},\"whnf_hits\":{},\"whnf_misses\":{}}}"
+                    ),
+                    ev.const_id.0,
+                    json_escape(&arena.format_name(ev.decl.header().name)),
+                    ev.result.is_ok(),
+                    ev.verify_time.as_nanos(),
+                    ev.attempts,
+                    ev.scratch_exprs,
+                    ev.vm_steps,
+                    ev.lazy_steps,
+                    ev.lazy_fallback_steps,
+                    ev.bytecode_calls,
+                    ev.whnf_calls,
+                    ev.cache_lookups,
+                    ev.whnf_hits,
+                    ev.whnf_misses,
+                );
+            }
+        });
+        written
+            .and_then(|_| writer.flush())
+            .map_err(|e| format!("{out}: {e}"))?;
+        verified.map_err(|e| e.to_string())?;
+    } else if inp == "-" {
         let mut buf = Vec::new();
         std::io::stdin()
             .read_to_end(&mut buf)
@@ -382,6 +427,18 @@ fn cmd_stream(args: &[String]) -> Result<(), String> {
             s.code_words,
         );
         if verify {
+            if profile.is_some() {
+                println!(
+                    "PROFILE | proofs_deferred={} forward_retries={} whnf_calls={} bytecode_calls={} lazy_steps={} lazy_fallback_steps={} whnf_misses={}",
+                    s.proofs_deferred,
+                    s.forward_retries,
+                    s.vm_stats.whnf_calls,
+                    s.vm_stats.bytecode_calls,
+                    s.vm_stats.lazy_steps,
+                    s.vm_stats.lazy_fallback_steps,
+                    s.adaptive.whnf_misses,
+                );
+            }
             println!(
                 "ADAPTIVE | perm_whnf_hits={} scratch_whnf_hits={} co_unfold_hits={} horizon_melts={} avg_probes={:.2}",
                 s.adaptive.perm_whnf_hits,

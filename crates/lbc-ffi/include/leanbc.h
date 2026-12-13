@@ -62,6 +62,7 @@ uint32_t lbc_verify_bundle(const uint8_t *ptr, size_t len, LbcVerifyResult *out)
 
 /* Reusable zero-cache-realloc verification workspace across multiple bundles. */
 LbcSession *lbc_session_new(void);
+/* A nonzero status clears all digests, including those from previous calls. */
 uint32_t lbc_session_verify_lbc(LbcSession *session, const uint8_t *ptr, size_t len, LbcVerifyResult *out);
 uint32_t lbc_session_digest_count(const LbcSession *session);
 /* Copy digest for const_id into *out.
