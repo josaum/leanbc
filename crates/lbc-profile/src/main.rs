@@ -2,6 +2,7 @@ mod bit_assign;
 mod grammar_miner;
 mod isa;
 mod kernel_pareto;
+mod lejepa;
 mod mdl_miner;
 mod rewrite_miner;
 mod struct_lift;
@@ -21,6 +22,7 @@ use lbc_pack::{
     encode_lbc3_chained, verify_dag_lossless_roundtrip,
 };
 use lbc_vm::VmError;
+use lejepa::{BytecodePair, extract_decl_bytecode_pair, run_lejepa_ablation};
 use mdl_miner::{mine_and_certify_mdl_macros, op_props};
 use rewrite_miner::mine_and_certify_rewrites;
 use struct_lift::{AlgebraicCarrier, discover_structural_liftings};
@@ -295,6 +297,7 @@ struct RealOleanProfile {
     roots: Vec<ExprId>,
     tag_frequencies: [u64; 12],
     decl_records: Vec<DeclCoverageRecord>,
+    bytecode_pairs: Vec<BytecodePair>,
     modules_streamed: usize,
     decls_total: usize,
     decls_ok: usize,
@@ -307,6 +310,7 @@ fn stream_real_olean_corpora(
     inputs: &[PathBuf],
     extra_search_paths: &[PathBuf],
     verify: bool,
+    collect_lejepa: bool,
 ) -> Result<RealOleanProfile, String> {
     let t0 = Instant::now();
     let mut sess = OleanStreamSession::new(VerifyOptions::default());
@@ -350,12 +354,16 @@ fn stream_real_olean_corpora(
     let mut roots: Vec<ExprId> = Vec::with_capacity(32_768);
     let mut bridge = OleanBridge::new();
     let mut decl_records: Vec<DeclCoverageRecord> = Vec::with_capacity(16_384);
+    let mut bytecode_pairs: Vec<BytecodePair> = Vec::new();
     let mut halted_decls: Vec<(String, String, u64)> = Vec::new();
     let mut decls_ok = 0usize;
 
     for inp in inputs {
         sess.stream_module_graph_profile(inp, &search_paths, true, |src_arena, _wk, ev| {
             let feats = bridge.ingest_decl(&mut profile_arena, src_arena, ev.decl, &mut roots);
+            if collect_lejepa && let Some(pair) = extract_decl_bytecode_pair(src_arena, ev.decl, ev.vm_steps, ev.whnf_calls) {
+                bytecode_pairs.push(pair);
+            }
             let decl_name = src_arena.format_name(ev.decl.header().name);
             let is_thm = matches!(ev.decl, lbc_isa::ConstantInfo::Thm(_));
 
@@ -394,7 +402,171 @@ fn stream_real_olean_corpora(
                     }
                 }
                 Err(kerr) => {
-                    halted_decls.push((decl_name, kerr.to_string(), ev.vm_steps));
+                    let detail = match kerr {
+                        KernelError::TypeMismatch {
+                            expected, actual, ..
+                        } => {
+                            fn fmt_brief(
+                                a: &lbc_isa::Arena,
+                                names: &[String],
+                                e: lbc_isa::ExprId,
+                                d: usize,
+                            ) -> String {
+                                if d == 0 {
+                                    return String::from("…");
+                                }
+                                match a.expr_kind(e) {
+                                    lbc_isa::ExprKind::BVar(i) => format!("#{i}"),
+                                    lbc_isa::ExprKind::FVar(i) => format!("@fv{i}"),
+                                    lbc_isa::ExprKind::Sort(l) => format!("Sort({l:?})"),
+                                    lbc_isa::ExprKind::Const { id, levels } => {
+                                        let nm = names
+                                            .get(id.0 as usize)
+                                            .map(String::as_str)
+                                            .filter(|s| !s.is_empty())
+                                            .unwrap_or("?");
+                                        if levels.is_empty() {
+                                            format!("{nm}(c{})", id.0)
+                                        } else {
+                                            format!("{nm}.{{{levels:?}}}(c{})", id.0)
+                                        }
+                                    }
+                                    lbc_isa::ExprKind::App { fn_expr, arg } => format!(
+                                        "({} {})",
+                                        fmt_brief(a, names, fn_expr, d - 1),
+                                        fmt_brief(a, names, arg, d - 1)
+                                    ),
+                                    lbc_isa::ExprKind::Lam {
+                                        binder_type, body, ..
+                                    } => format!(
+                                        "(λ:{} => {})",
+                                        fmt_brief(a, names, binder_type, d - 1),
+                                        fmt_brief(a, names, body, d - 1)
+                                    ),
+                                    lbc_isa::ExprKind::Pi {
+                                        binder_type, body, ..
+                                    } => format!(
+                                        "(Π:{} → {})",
+                                        fmt_brief(a, names, binder_type, d - 1),
+                                        fmt_brief(a, names, body, d - 1)
+                                    ),
+                                    lbc_isa::ExprKind::Let { val, body, .. } => format!(
+                                        "(let {} in {})",
+                                        fmt_brief(a, names, val, d - 1),
+                                        fmt_brief(a, names, body, d - 1)
+                                    ),
+                                    lbc_isa::ExprKind::Proj {
+                                        type_id,
+                                        field_idx,
+                                        struct_expr,
+                                    } => format!(
+                                        "({}.{field_idx} {})",
+                                        names
+                                            .get(type_id.0 as usize)
+                                            .map(String::as_str)
+                                            .unwrap_or("?"),
+                                        fmt_brief(a, names, struct_expr, d - 1)
+                                    ),
+                                    lbc_isa::ExprKind::LitNatSmall(v) => format!("{v}"),
+                                    lbc_isa::ExprKind::LitNatBig(_) => String::from("<bignat>"),
+                                    lbc_isa::ExprKind::LitStr(s) => format!("{:?}", a.get_str(s)),
+                                }
+                            }
+                            let mut diffs = Vec::new();
+                            fn collect_diffs(
+                                a: &lbc_isa::Arena,
+                                names: &[String],
+                                e1: lbc_isa::ExprId,
+                                e2: lbc_isa::ExprId,
+                                path: &str,
+                                out: &mut Vec<String>,
+                            ) {
+                                if e1 == e2 || out.len() >= 12 {
+                                    return;
+                                }
+                                let mut s1 = Vec::new();
+                                let mut h1 = e1;
+                                while let lbc_isa::ExprKind::App { fn_expr, arg } = a.expr_kind(h1) {
+                                    s1.push(arg);
+                                    h1 = fn_expr;
+                                }
+                                s1.reverse();
+                                let mut s2 = Vec::new();
+                                let mut h2 = e2;
+                                while let lbc_isa::ExprKind::App { fn_expr, arg } = a.expr_kind(h2) {
+                                    s2.push(arg);
+                                    h2 = fn_expr;
+                                }
+                                s2.reverse();
+                                if h1 == h2 && s1.len() == s2.len() && !s1.is_empty() {
+                                    for (idx, (&a1, &a2)) in s1.iter().zip(s2.iter()).enumerate() {
+                                        if a1 != a2 {
+                                            collect_diffs(
+                                                a,
+                                                names,
+                                                a1,
+                                                a2,
+                                                &format!("{path}.arg[{idx}]"),
+                                                out,
+                                            );
+                                        }
+                                    }
+                                    return;
+                                }
+                                match (a.expr_kind(e1), a.expr_kind(e2)) {
+                                    (
+                                        lbc_isa::ExprKind::Lam {
+                                            binder_type: t1,
+                                            body: b1,
+                                            ..
+                                        },
+                                        lbc_isa::ExprKind::Lam {
+                                            binder_type: t2,
+                                            body: b2,
+                                            ..
+                                        },
+                                    )
+                                    | (
+                                        lbc_isa::ExprKind::Pi {
+                                            binder_type: t1,
+                                            body: b1,
+                                            ..
+                                        },
+                                        lbc_isa::ExprKind::Pi {
+                                            binder_type: t2,
+                                            body: b2,
+                                            ..
+                                        },
+                                    ) => {
+                                        if t1 != t2 {
+                                            collect_diffs(a, names, t1, t2, &format!("{path}.ty"), out);
+                                        }
+                                        if b1 != b2 {
+                                            collect_diffs(a, names, b1, b2, &format!("{path}.body"), out);
+                                        }
+                                    }
+                                    _ => {
+                                        out.push(format!(
+                                            "\n      [{path}]\n        EXP: {}\n        ACT: {}",
+                                            fmt_brief(a, names, e1, 14),
+                                            fmt_brief(a, names, e2, 14),
+                                        ));
+                                    }
+                                }
+                            }
+                            collect_diffs(
+                                src_arena,
+                                &profile_arena.const_names,
+                                *expected,
+                                *actual,
+                                "root",
+                                &mut diffs,
+                            );
+                            format!("{kerr}{}", diffs.join(""))
+                        }
+                        _ => kerr.to_string(),
+                    };
+                    halted_decls.push((decl_name, detail, ev.vm_steps));
                     match kerr {
                         KernelError::Vm {
                             err: VmError::CallDepthExceeded(_) | VmError::OutOfFuel,
@@ -439,6 +611,7 @@ fn stream_real_olean_corpora(
         decls_total: decl_records.len(),
         decls_ok,
         decl_records,
+        bytecode_pairs,
         modules_streamed: sess.summary.modules_streamed,
         halted_decls,
         total_vm_steps: sess.summary.vm_stats.bytecode_steps
@@ -1129,6 +1302,9 @@ fn run_cli() -> Result<(), String> {
     let mut free_core = false;
     let mut compare_v2 = false;
     let mut pack_mode = false;
+    let mut lejepa_mode = false;
+    let mut latent_dim: usize = 16;
+    let mut lejepa_epochs: usize = 80;
     let mut pack_out: Option<PathBuf> = None;
     let mut lbc3_out: Option<PathBuf> = None;
     let mut tiny_rs_out: Option<PathBuf> = None;
@@ -1144,6 +1320,23 @@ fn run_cli() -> Result<(), String> {
             "--free-core" => free_core = true,
             "--compare-v2" => compare_v2 = true,
             "--pack" => pack_mode = true,
+            "--lejepa" => lejepa_mode = true,
+            "--latent-dim" => {
+                i += 1;
+                latent_dim = args
+                    .get(i)
+                    .ok_or("missing <d> after --latent-dim")?
+                    .parse()
+                    .map_err(|e| format!("invalid --latent-dim: {e}"))?;
+            }
+            "--lejepa-epochs" => {
+                i += 1;
+                lejepa_epochs = args
+                    .get(i)
+                    .ok_or("missing <E> after --lejepa-epochs")?
+                    .parse()
+                    .map_err(|e| format!("invalid --lejepa-epochs: {e}"))?;
+            }
             "--emit-pack" => {
                 i += 1;
                 pack_out = Some(PathBuf::from(
@@ -1217,7 +1410,7 @@ fn run_cli() -> Result<(), String> {
         return Ok(());
     }
 
-    let prof = stream_real_olean_corpora(&oleans, &extra_paths, verify)?;
+    let prof = stream_real_olean_corpora(&oleans, &extra_paths, verify, lejepa_mode)?;
     println!(
         "[REAL .olean STREAM] {:.2} ms | modules={} | decls_ok={}/{} | pre_apoptosis_dag_nodes={} | roots={} | vm_steps={}",
         prof.elapsed_ms,
@@ -1238,6 +1431,57 @@ fn run_cli() -> Result<(), String> {
         }
     }
     println!();
+
+    if lejepa_mode {
+        let rep = run_lejepa_ablation(&prof.bytecode_pairs, latent_dim, lejepa_epochs)?;
+        println!(
+            "=== LeJEPA + SIGReg LINEAR BYTECODE PROJECTION (pairs={} [train={}, test={}], d={}) ===",
+            rep.total_pairs, rep.train_pairs, rep.test_pairs, rep.latent_dim
+        );
+        println!(
+            "{:<30} | {:>7} | {:>7} | {:>6} | {:>7} | {:>6} | {:>6} | {:>6} | {:>6} | {:>6}",
+            "Regime", "TestMSE", "SIGRegA", "EffRkA", "CovErrA", "R@1%", "R@5%", "R@10%", "MRR", "AUROC"
+        );
+        for m in [&rep.unregularized, &rep.sigreg_mild, &rep.sigreg_strong] {
+            println!(
+                "{:<30} | {:>7.4} | {:>7.4} | {:>6.2} | {:>7.3} | {:>6.1} | {:>6.1} | {:>6.1} | {:>6.3} | {:>6.3}",
+                m.label,
+                m.test_pred_mse,
+                m.iso_a.epps_pulley_sigreg,
+                m.iso_a.effective_rank,
+                m.iso_a.cov_frob_err_norm,
+                m.recall_at_1,
+                m.recall_at_5,
+                m.recall_at_10,
+                m.mrr,
+                m.anomaly_auroc,
+            );
+        }
+        let s = &rep.sigreg_mild;
+        println!(
+            "\n[LeJEPA SIGReg λ=0.35 Geometry] View A(Statement): ||μ||={:.4}, var∈[{:.2},{:.2}], eff_rank={:.2}/{d} | View B(.lbc3 Proof): ||μ||={:.4}, var∈[{:.2},{:.2}], eff_rank={:.2}/{d}",
+            s.iso_a.mean_l2_norm,
+            s.iso_a.min_var,
+            s.iso_a.max_var,
+            s.iso_a.effective_rank,
+            s.iso_b.mean_l2_norm,
+            s.iso_b.min_var,
+            s.iso_b.max_var,
+            s.iso_b.effective_rank,
+            d = rep.latent_dim,
+        );
+        println!(
+            "  Anomaly residual: clean={:.3} vs mismatched={:.3} ({:.2}x separation, AUROC={:.4}) | train={:.1} ms\n",
+            s.clean_residual,
+            s.anomaly_residual,
+            s.anomaly_residual / s.clean_residual.max(1e-9),
+            s.anomaly_auroc,
+            s.train_ms,
+        );
+        if !pack_mode {
+            return Ok(());
+        }
+    }
 
     if pack_mode {
         let corpus_label = oleans

@@ -1,5 +1,6 @@
 /target/
 /.leio-code/
+/.leio/
 *.wasm
 *.dSYM
 .DS_Store

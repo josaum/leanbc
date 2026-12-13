@@ -161,7 +161,7 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
         rec_levels: &[LevelId],
         args: &[ExprId],
     ) -> Result<bool, VmError> {
-        if self.depth > 64 {
+        if self.depth > 512 {
             return Ok(false);
         }
         let major_idx = rec.major_idx();
@@ -229,7 +229,7 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
         rec: &RecursorVal,
         major: ExprId,
     ) -> Result<Option<(ConstId, Vec<ExprId>)>, VmError> {
-        if self.depth > 64 || rec.rules.len() != 1 || rec.num_indices != 0 {
+        if self.depth > 512 || rec.rules.len() != 1 || rec.num_indices != 0 {
             return Ok(None);
         }
         let ctor_id = rec.rules[0].ctor;
