@@ -1063,6 +1063,28 @@ impl OleanStreamSession {
         self.name_to_const.get(nid)
     }
 
+    /// Borrow the streamed persistent environment components together for offline
+    /// discovery, TCB rewrite certification (`certify_rewrite`), and structural lifting.
+    pub fn env_parts_mut(
+        &mut self,
+    ) -> (
+        &mut Arena,
+        &[ConstantInfo],
+        &ConstMetaTable,
+        &[u32],
+        &WellKnown,
+        &mut KernelScratch,
+    ) {
+        (
+            &mut self.arena,
+            &self.decls,
+            &self.meta,
+            &self.code.words,
+            &self.wk,
+            &mut self.scratch,
+        )
+    }
+
     /// Streams an `.olean` and all its transitive imports in topological dependency order,
     /// reading each module's bytes into RAM, compiling → analyzing → proofchecking immediately,
     /// and releasing raw `.olean` bytes before advancing to the next module.

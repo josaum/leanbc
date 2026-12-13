@@ -1,3 +1,4 @@
+use crate::rewrite::CertifiedRewriteTable;
 use crate::subst::{inst_expr_levels, inst_level, instantiate_bvars_rev};
 use crate::value::{NeutralHead, VmVal};
 use crate::well_known::WellKnown;
@@ -105,6 +106,7 @@ pub struct VmStats {
     pub rec_reductions: u64,
     pub proj_reductions: u64,
     pub quot_reductions: u64,
+    pub rewrite_hits: u64,
 }
 
 /// Dual-tier WHNF memoization caches with O(1) generation-stamped resets and probe telemetry:
@@ -257,6 +259,7 @@ pub struct Vm<'a, 'c> {
     pub meta: &'a ConstMetaTable,
     pub code: &'a [u32],
     pub wk: &'a WellKnown,
+    pub rewrites: Option<&'a CertifiedRewriteTable>,
     pub caches: &'c mut VmCaches,
     pub fuel: u64,
     pub call_depth: u32,
@@ -279,6 +282,7 @@ impl<'a, 'c> Vm<'a, 'c> {
             meta,
             code,
             wk,
+            rewrites: None,
             caches,
             fuel: cfg.fuel,
             call_depth: 0,
@@ -595,6 +599,23 @@ impl<'a, 'c> Vm<'a, 'c> {
                     }
 
                     if let ExprKind::Const { id, .. } = arena.expr_kind(head_whnf) {
+                        if unfold_defs {
+                            if let Some(table) = self.rewrites {
+                                if table.has_rules_for(id) {
+                                    let lvls = match arena.expr_kind(head_whnf) {
+                                        ExprKind::Const { levels, .. } => levels.to_vec(),
+                                        _ => Vec::new(),
+                                    };
+                                    if let Some(rewritten) =
+                                        table.try_rewrite(arena, id, &lvls, &args)
+                                    {
+                                        self.stats.rewrite_hits += 1;
+                                        expr = rewritten;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
                         let cmeta = self.meta.get(id);
 
                         if (cmeta & CM_IS_NAT_BUILTIN) != 0 {

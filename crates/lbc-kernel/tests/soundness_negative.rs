@@ -2626,3 +2626,173 @@ fn rejects_diverging_tail_call_loop_in_lbc_bundle_via_fuel_with_zero_scratch_lea
         "expected deterministic OutOfFuel on adversarial diverging tail-call .lbc bundle, got {err:?}"
     );
 }
+
+#[test]
+fn certify_rewrite_accepts_defeq_shortcut_and_rejects_unsound_candidates() {
+    use lbc_kernel::{
+        CertifiedRewriteTable, KernelScratch, RewriteRule, certify_and_insert_rewrite,
+        certify_rewrite,
+    };
+    use lbc_vm::{Vm, VmCaches, VmConfig, WellKnown};
+
+    let mut b = Bundle::new();
+    let (_prop, type0) = mk_prop_and_type(&mut b);
+    let u_name = b.arena.mk_name_path("u");
+    let u_param = b.arena.lvl_param(0);
+    let sort_u = b.arena.mk_sort(u_param);
+    let a_n = b.arena.mk_name_path("α");
+    let x_n = b.arena.mk_name_path("x");
+    let y_n = b.arena.mk_name_path("y");
+    let b0 = b.arena.mk_bvar(0);
+    let b1 = b.arena.mk_bvar(1);
+    let b2 = b.arena.mk_bvar(2);
+
+    // `def fst.{u} (α : Sort u) (x : α) (y : α) : α := x`
+    let fst_id = ConstId(0);
+    let fst_ty = {
+        let p_y = b.arena.mk_pi(y_n, b1, b2, BinderInfo::Default);
+        let p_x = b.arena.mk_pi(x_n, b0, p_y, BinderInfo::Default);
+        b.arena.mk_pi(a_n, sort_u, p_x, BinderInfo::Default)
+    };
+    let fst_val = {
+        let l_y = b.arena.mk_lam(y_n, b1, b1, BinderInfo::Default);
+        let l_x = b.arena.mk_lam(x_n, b0, l_y, BinderInfo::Default);
+        b.arena.mk_lam(a_n, sort_u, l_x, BinderInfo::Default)
+    };
+    b.decls.push(ConstantInfo::Def(DefinitionVal {
+        header: ConstantHeader {
+            id: fst_id,
+            name: b.arena.mk_name_path("fst"),
+            level_params: vec![u_name],
+            ty: fst_ty,
+        },
+        value: fst_val,
+        code: CodeOffset::NONE,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Safe,
+    }));
+
+    // Verify the bundle first so `fst` is well-typed.
+    verify_bundle(&mut b, VerifyOptions::default()).expect("fst bundle must verify");
+
+    let (wk, meta) = WellKnown::resolve_with_meta(&b.arena, &b.decls);
+    let mut scratch = KernelScratch::new();
+    let mut table = CertifiedRewriteTable::new();
+    let perm_before = b.arena.exprs.len();
+
+    let fv1 = b.arena.mk_fvar(1); // α : Sort u
+    let fv2 = b.arena.mk_fvar(2); // x : α
+    let fv3 = b.arena.mk_fvar(3); // y : α
+    let fv4 = b.arena.mk_fvar(4); // unbound hole
+
+    // 1. Positive: `fst.{u} α x y ↦ x` MUST certify and execute in 1 step in `Vm::whnf`.
+    let valid_rule = RewriteRule {
+        head_const: fst_id,
+        num_lparams: 1,
+        hole_types: vec![sort_u, fv1, fv1],
+        lhs_args: vec![fv1, fv2, fv3],
+        rhs: fv2,
+    };
+    assert!(
+        certify_and_insert_rewrite(
+            &mut b.arena,
+            &b.decls,
+            &meta,
+            &b.code,
+            &wk,
+            &mut scratch,
+            &mut table,
+            valid_rule,
+            VerifyOptions::default(),
+        ),
+        "valid definitional rewrite fst α x y ↦ x must certify"
+    );
+    assert_eq!(table.len(), 1);
+    assert_eq!(
+        b.arena.exprs.len(),
+        perm_before + 4,
+        "certification must not leak transient proof nodes into PermArena"
+    );
+
+    // 2. Negative: unsound `fst.{u} α x y ↦ y` MUST be rejected.
+    let unsound_rule = RewriteRule {
+        head_const: fst_id,
+        num_lparams: 1,
+        hole_types: vec![sort_u, fv1, fv1],
+        lhs_args: vec![fv1, fv2, fv3],
+        rhs: fv3,
+    };
+    assert!(
+        !certify_rewrite(
+            &mut b.arena,
+            &b.decls,
+            &meta,
+            &b.code,
+            &wk,
+            &mut scratch,
+            &unsound_rule,
+            VerifyOptions::default(),
+        ),
+        "unsound rewrite fst α x y ↦ y must be strictly rejected"
+    );
+
+    // 3. Negative: unbound RHS hole `fv4` MUST be rejected.
+    let unbound_rule = RewriteRule {
+        head_const: fst_id,
+        num_lparams: 1,
+        hole_types: vec![sort_u, fv1, fv1, fv1],
+        lhs_args: vec![fv1, fv2, fv3],
+        rhs: fv4,
+    };
+    assert!(
+        !certify_rewrite(
+            &mut b.arena,
+            &b.decls,
+            &meta,
+            &b.code,
+            &wk,
+            &mut scratch,
+            &unbound_rule,
+            VerifyOptions::default(),
+        ),
+        "rewrite referencing unbound RHS hole must be rejected"
+    );
+
+    // 4. Negative: wrong universe level arity (`num_lparams = 0` for 1-param `fst`) MUST be rejected.
+    let bad_lparam_rule = RewriteRule {
+        head_const: fst_id,
+        num_lparams: 0,
+        hole_types: vec![type0, fv1, fv1],
+        lhs_args: vec![fv1, fv2, fv3],
+        rhs: fv2,
+    };
+    assert!(
+        !certify_rewrite(
+            &mut b.arena,
+            &b.decls,
+            &meta,
+            &b.code,
+            &wk,
+            &mut scratch,
+            &bad_lparam_rule,
+            VerifyOptions::default(),
+        ),
+        "rewrite with mismatched universe arity must be rejected"
+    );
+
+    // 5. Execute certified rewrite in `Vm::whnf`: `fst.{1} Type a b` reduces in 1 hit!
+    let one = b.arena.lvl_succ(b.arena.lvl_zero());
+    let f_a = b.arena.mk_fvar(100);
+    let f_b = b.arena.mk_fvar(101);
+    let head = b.arena.mk_const(fst_id, &[one]);
+    let e1 = b.arena.mk_app(head, type0);
+    let e2 = b.arena.mk_app(e1, f_a);
+    let call = b.arena.mk_app(e2, f_b);
+
+    let mut caches = VmCaches::new();
+    let mut vm = Vm::new(&b.decls, &meta, &b.code, &wk, &mut caches, VmConfig::default());
+    vm.rewrites = Some(&table);
+    let reduced = vm.whnf(&mut b.arena, call).expect("whnf with certified rewrite failed");
+    assert_eq!(reduced, f_a);
+    assert_eq!(vm.stats.rewrite_hits, 1);
+}

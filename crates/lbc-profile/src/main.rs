@@ -1,17 +1,23 @@
 mod bit_assign;
+mod grammar_miner;
 mod isa;
 mod kernel_pareto;
 mod mdl_miner;
+mod rewrite_miner;
+mod struct_lift;
 
 use bit_assign::{
     OpcodeSpec, emit_lbc_isa_rust, optimize_and_ablate_bit_assignment, run_algebraic_self_checks,
 };
+use grammar_miner::mine_and_certify_dag_repair;
 use isa::{ExprId, ExprTag, OleanBridge, ProfileArena};
 use kernel_pareto::{DeclCoverageRecord, KernelHook, format_hook_set, solve_kernel_pareto};
 use lbc_kernel::{KernelError, VerifyOptions};
 use lbc_olean::{OleanStreamSession, default_lean_search_paths};
 use lbc_vm::VmError;
 use mdl_miner::{mine_and_certify_mdl_macros, op_props};
+use rewrite_miner::mine_and_certify_rewrites;
+use struct_lift::{AlgebraicCarrier, discover_structural_liftings};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -278,6 +284,7 @@ fn run_demo_mode(max_macros: usize, sa_iters: usize, free_core: bool, compare_v2
 }
 
 struct RealOleanProfile {
+    session: OleanStreamSession,
     arena: ProfileArena,
     roots: Vec<ExprId>,
     tag_frequencies: [u64; 12],
@@ -434,6 +441,7 @@ fn stream_real_olean_corpora(
             + sess.summary.vm_stats.quot_reductions
             + sess.summary.vm_stats.nat_fast_ops,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        session: sess,
     })
 }
 
@@ -581,6 +589,175 @@ fn run_layer_c_report(
     print!("{}", emit_lbc_isa_rust(&specs, best_codes, best_score));
 }
 
+fn run_extension_pack_report(
+    mut session: OleanStreamSession,
+    mut arena: ProfileArena,
+    roots: &[ExprId],
+    tag_weights: &[u64; 12],
+    max_rules: usize,
+    max_rewrites: usize,
+    sa_iters: usize,
+    free_core: bool,
+) {
+    // LAYER 1: Arbitrary Syntactic Functors via Generic Bottom-Up DAG Re-Pair (ZERO hardcoded shapes!)
+    let t1 = Instant::now();
+    let repair = mine_and_certify_dag_repair(&mut arena, roots, max_rules);
+    let t1_ms = t1.elapsed().as_secs_f64() * 1000.0;
+
+    // Also run legacy hand-written `MacroTemplate` baseline for honest head-to-head comparison.
+    let legacy = mine_and_certify_mdl_macros(&mut arena, roots, max_rules);
+    let legacy_net = legacy.pareto_curve.last().map_or(0, |x| x.3);
+
+    println!(
+        "=== PACK LAYER 1: Generic DAG Re-Pair Grammar Mining ({} nodes, {:.1} ms; ZERO hardcoded templates) ===",
+        repair.total_nodes, t1_ms
+    );
+    println!(
+        "{:<3} | {:<36} | {:<5} | {:<5} | {:<8} | {:<10} | {:<6} | {:<10} | Certified",
+        "#", "Discovered Functor", "Nodes", "Holes", "Hits", "Gross B", "Desc B", "Net MDL B"
+    );
+    for (i, r) in repair.rules.iter().enumerate() {
+        println!(
+            "{:<3} | {:<36} | {:<5} | {:<5} | {:<8} | {:<10} | {:<6} | {:<10} | {}/{} exact",
+            i + 1,
+            r.display_name,
+            r.rule.core_node_count(),
+            r.rule.hole_count,
+            r.non_overlapping_hits,
+            r.gross_bytes_saved,
+            r.description_bytes,
+            r.net_mdl_bytes,
+            r.certified_witnesses,
+            r.non_overlapping_hits
+        );
+    }
+    let ratio = (repair.compressed_wire_bytes as f64 + repair.total_description_bytes as f64)
+        / (repair.baseline_wire_bytes.max(1) as f64);
+    println!(
+        "DAG Re-Pair K={}: wire+desc={}/{} B ({:.1}% of baseline, net_saved={} B) vs hand-written MacroTemplate net_saved={} B (delta={:+} B)",
+        repair.rules.len(),
+        repair.compressed_wire_bytes + repair.total_description_bytes,
+        repair.baseline_wire_bytes,
+        ratio * 100.0,
+        repair.total_net_mdl_saved,
+        legacy_net,
+        repair.total_net_mdl_saved - legacy_net,
+    );
+
+    // Feed discovered generic `GrammarRule`s directly into Layer C bit-assignment!
+    let mut specs = core_opcode_specs_with_weights(Some(tag_weights), free_core);
+    for r in &repair.rules {
+        specs.push(OpcodeSpec {
+            name: r.display_name.clone(),
+            props: r.rule.semantic_props(),
+            weight: r.non_overlapping_hits,
+            fixed_code: None,
+        });
+    }
+    let abl = optimize_and_ablate_bit_assignment(&specs, sa_iters);
+    let best_sc = [
+        &abl.constructive_score,
+        &abl.sa_order1_score,
+        &abl.sa_walsh_score,
+    ]
+    .into_iter()
+    .min_by(|a, b| a.energy.total_cmp(&b.energy))
+    .unwrap();
+    println!(
+        "Layer C on DAG Re-Pair ({} opcodes, free_core={free_core}): Sequential E={:.1} ({}/8 pure) -> Optimized E={:.1} ({}/8 pure, FP={}, DispatchOps={})\n",
+        specs.len(),
+        abl.sequential_score.energy,
+        abl.sequential_score.pure_holland_schemas,
+        best_sc.energy,
+        best_sc.pure_holland_schemas,
+        best_sc.total_false_positives,
+        best_sc.total_dispatch_ops,
+    );
+
+    // LAYER 2: Discovered & TCB-Certified Semantic Rewrites (`L ↦ R`) via unmodified `is_def_eq`
+    let (s_arena, decls, meta, code, wk, scratch) = session.env_parts_mut();
+    let rw = mine_and_certify_rewrites(s_arena, decls, meta, code, wk, scratch, max_rewrites);
+    println!(
+        "=== PACK LAYER 2: TCB-Certified Semantic Rewrites (`is_def_eq` Gate; 0 B added trust) ==="
+    );
+    println!(
+        "Candidates mined={} (def_shortcuts={}, thm_eq_lemmas={}) | CERTIFIED={} (def={}, thm_eq={}) | REJECTED_BY_TCB={} | {:.1} ms",
+        rw.total_candidates,
+        rw.def_candidates,
+        rw.thm_eq_candidates,
+        rw.certified_accepted,
+        rw.certified_def_shortcuts,
+        rw.certified_thm_eqs,
+        rw.rejected_by_tcb,
+        rw.certify_ms
+    );
+    for (i, s) in rw.samples.iter().enumerate() {
+        println!(
+            "  [{:>2}] {:<12} {:<36} -> head={} (arity={}, lparams={}, holes={})",
+            i + 1,
+            s.source_kind,
+            s.source_name,
+            s.head_name,
+            s.arity,
+            s.num_lparams,
+            s.num_holes
+        );
+    }
+    println!();
+
+    // LAYER 3: Structural Algebraic Lifting (ZERO string-name matching!)
+    let t3 = Instant::now();
+    let lift = discover_structural_liftings(s_arena, decls, meta, code, wk, scratch);
+    let t3_ms = t3.elapsed().as_secs_f64() * 1000.0;
+    println!(
+        "=== PACK LAYER 3: Structural Algebraic Lifting ({} inductives, {} Prop skipped, {:.1} ms; ZERO name checks) ===",
+        lift.total_inductives, lift.prop_inductives_skipped, t3_ms
+    );
+    println!(
+        "PeanoU64={} | Transitive->PeanoU64={} | UnboxedWrapper(Prop-erased)={} | Newtype={} | EnumTagU8={} | UnitZST={} | Empty={} | Record={} | GeneralADT={}",
+        lift.peano_u64_count,
+        lift.transitive_peano_u64_count,
+        lift.unboxed_wrapper_count,
+        lift.newtype_count,
+        lift.enum_u8_count,
+        lift.unit_zst_count,
+        lift.empty_count,
+        lift.product_record_count,
+        lift.general_adt_count,
+    );
+    println!("Discovered hardware-liftable carriers (PeanoU64 / EnumTagU8 / Transitive PeanoU64 / Prop-erased UnboxedWrapper):");
+    let mut shown = 0usize;
+    for item in &lift.lifted {
+        let interesting = matches!(
+            item.carrier,
+            AlgebraicCarrier::PeanoU64 { .. }
+                | AlgebraicCarrier::EnumTagU8 { .. }
+                | AlgebraicCarrier::UnboxedWrapper { .. }
+        ) || item.transitive_target.starts_with("PeanoU64");
+        if interesting && shown < 28 {
+            let tag = match item.carrier {
+                AlgebraicCarrier::PeanoU64 { .. } => "PeanoU64".to_string(),
+                AlgebraicCarrier::EnumTagU8 { arity } => format!("EnumTagU8({arity})"),
+                AlgebraicCarrier::UnboxedWrapper {
+                    total_fields,
+                    prop_fields,
+                    ..
+                } => format!("UnboxedWrapper(1 comp + {prop_fields}/{total_fields} Prop erased)"),
+                AlgebraicCarrier::NewtypeTransparent { .. } => "NewtypeTransparent".to_string(),
+                _ => format!("{:?}", item.carrier),
+            };
+            println!(
+                "  - {:<24} | {:<46} | chain: {} => {}",
+                item.name,
+                tag,
+                item.chain.join(" -> "),
+                item.transitive_target
+            );
+            shown += 1;
+        }
+    }
+}
+
 fn measure_wasm_footprint_note() {
     let tcb = Path::new("/tmp/lbc_ffi_tcb.wasm");
     let full = Path::new("/tmp/lbc_ffi_full.wasm");
@@ -605,11 +782,11 @@ fn measure_wasm_footprint_note() {
 
 fn usage() {
     eprintln!(
-        "lbc-profile - 3-Layer Certified MDL Byte-Encoding & Bit-Assignment Optimizer for leanbc\n\
+        "lbc-profile - 3-Layer Certified MDL Byte-Encoding & Data-Driven Extension Pack Optimizer for leanbc\n\
          \n\
          USAGE:\n\
            lbc-profile [--demo] [--free-core] [--max-macros <K>] [--sa-iters <N>]\n\
-           lbc-profile <file.olean>... [--free-core] [--max-macros <K>] [--sa-iters <N>] [--no-verify] [--lean-path <dir>]\n"
+           lbc-profile <file.olean>... [--pack] [--max-rewrites <M>] [--free-core] [--compare-v2] [--max-macros <K>] [--sa-iters <N>] [--no-verify] [--lean-path <dir>]\n"
     );
 }
 
@@ -618,11 +795,13 @@ fn run_cli() -> Result<(), String> {
     let mut oleans: Vec<PathBuf> = Vec::new();
     let mut extra_paths: Vec<PathBuf> = Vec::new();
     let mut max_macros: usize = 22;
+    let mut max_rewrites: usize = 500;
     let mut sa_iters: usize = 25_000;
     let mut verify = true;
     let mut force_demo = false;
     let mut free_core = false;
     let mut compare_v2 = false;
+    let mut pack_mode = false;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -634,6 +813,7 @@ fn run_cli() -> Result<(), String> {
             "--demo" => force_demo = true,
             "--free-core" => free_core = true,
             "--compare-v2" => compare_v2 = true,
+            "--pack" => pack_mode = true,
             "--no-verify" => verify = false,
             "--max-macros" => {
                 i += 1;
@@ -642,6 +822,14 @@ fn run_cli() -> Result<(), String> {
                     .ok_or("missing <K> after --max-macros")?
                     .parse()
                     .map_err(|e| format!("invalid --max-macros: {e}"))?;
+            }
+            "--max-rewrites" => {
+                i += 1;
+                max_rewrites = args
+                    .get(i)
+                    .ok_or("missing <M> after --max-rewrites")?
+                    .parse()
+                    .map_err(|e| format!("invalid --max-rewrites: {e}"))?;
             }
             "--sa-iters" => {
                 i += 1;
@@ -699,6 +887,20 @@ fn run_cli() -> Result<(), String> {
         }
     }
     println!();
+
+    if pack_mode {
+        run_extension_pack_report(
+            prof.session,
+            prof.arena,
+            &prof.roots,
+            &prof.tag_frequencies,
+            max_macros,
+            max_rewrites,
+            sa_iters,
+            free_core,
+        );
+        return Ok(());
+    }
 
     let hooks = default_hooks();
     run_three_layer_report(
