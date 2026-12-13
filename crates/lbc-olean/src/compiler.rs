@@ -100,7 +100,8 @@ fn lower_modules(modules: &[LoadedModule]) -> Result<(Bundle, CompileStats), Ole
 
     let mut const_map: HashMap<NameId, usize> = HashMap::new();
     let mut pending: Vec<PendingConst<'_>> = Vec::new();
-    let mut mod_name_caches: Vec<(HashMap<RawNameId, NameId>, Option<HashMap<RawNameId, NameId>>)> =
+    type NameCache = HashMap<RawNameId, NameId>;
+    let mut mod_name_caches: Vec<(NameCache, Option<NameCache>)> =
         Vec::with_capacity(modules.len());
 
     for m in modules {
@@ -182,7 +183,7 @@ fn lower_modules(modules: &[LoadedModule]) -> Result<(Bundle, CompileStats), Ole
 
     // Per-module name cache keyed by RawModule pointer for fast lookups.
     let mut raw_name_caches: HashMap<*const RawModule, HashMap<RawNameId, NameId>> = HashMap::new();
-    for (m, (pnc, prnc)) in modules.iter().zip(mod_name_caches.into_iter()) {
+    for (m, (pnc, prnc)) in modules.iter().zip(mod_name_caches) {
         raw_name_caches.insert(&m.public as *const RawModule, pnc);
         if let (Some(pm), Some(nc)) = (&m.private, prnc) {
             raw_name_caches.insert(pm as *const RawModule, nc);

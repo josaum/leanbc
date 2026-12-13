@@ -591,8 +591,8 @@ impl<'a, 'c> Vm<'a, 'c> {
                         continue;
                     }
 
-                    if let ExprKind::FVar(fid) = arena.expr_kind(head_whnf) {
-                        if let Some(val) = k_hook.lookup_let_fvar(fid) {
+                    if let ExprKind::FVar(fid) = arena.expr_kind(head_whnf)
+                        && let Some(val) = k_hook.lookup_let_fvar(fid) {
                             let mut rebuilt = val;
                             for &a in &args {
                                 rebuilt = arena.mk_app(rebuilt, a);
@@ -600,12 +600,11 @@ impl<'a, 'c> Vm<'a, 'c> {
                             expr = rebuilt;
                             continue;
                         }
-                    }
 
                     if let ExprKind::Const { id, .. } = arena.expr_kind(head_whnf) {
-                        if unfold_defs {
-                            if let Some(table) = self.rewrites {
-                                if table.has_rules_for(id) {
+                        if unfold_defs
+                            && let Some(table) = self.rewrites
+                                && table.has_rules_for(id) {
                                     let lvls = match arena.expr_kind(head_whnf) {
                                         ExprKind::Const { levels, .. } => levels.to_vec(),
                                         _ => Vec::new(),
@@ -618,8 +617,6 @@ impl<'a, 'c> Vm<'a, 'c> {
                                         continue;
                                     }
                                 }
-                            }
-                        }
                         let cmeta = self.meta.get(id);
 
                         if (cmeta & CM_IS_NAT_BUILTIN) != 0 {
@@ -627,13 +624,12 @@ impl<'a, 'c> Vm<'a, 'c> {
                             if tag == WellKnownTag::NatSucc {
                                 // `Nat.succ` is a constructor (already in WHNF!). Only fold an
                                 // already-literal argument in O(1); never eagerly force open args.
-                                if args.len() == 1 {
-                                    if let NatHead::Val(n) = self.classify_nat_head(arena, args[0]) {
+                                if args.len() == 1
+                                    && let NatHead::Val(n) = self.classify_nat_head(arena, args[0]) {
                                         self.stats.nat_fast_ops += 1;
                                         expr = arena.mk_lit_nat(n.succ());
                                         continue;
                                     }
-                                }
                             } else if unfold_defs && args.len() >= 2 {
                                 let arg0 = args[0];
                                 frames.push(WhnfFrame::NatExtract {
@@ -735,8 +731,8 @@ impl<'a, 'c> Vm<'a, 'c> {
                                 }
                             }
                             CM_KIND_DEF => {
-                                if unfold_defs {
-                                    if let Some(next) = self.unfold_def_app(
+                                if unfold_defs
+                                    && let Some(next) = self.unfold_def_app(
                                         arena,
                                         id,
                                         cmeta,
@@ -748,7 +744,6 @@ impl<'a, 'c> Vm<'a, 'c> {
                                         expr = next;
                                         continue;
                                     }
-                                }
                             }
                             _ => {}
                         }
@@ -782,8 +777,8 @@ impl<'a, 'c> Vm<'a, 'c> {
                         saved_unfold,
                     } => {
                         self.store_whnf_cache(arena, orig_struct, val, true);
-                        if let ExprKind::LitStr(sid) = arena.expr_kind(val) {
-                            if let Some(expanded) = string_lit_to_ctor(
+                        if let ExprKind::LitStr(sid) = arena.expr_kind(val)
+                            && let Some(expanded) = string_lit_to_ctor(
                                 arena,
                                 self.wk,
                                 sid,
@@ -800,9 +795,8 @@ impl<'a, 'c> Vm<'a, 'c> {
                                 unfold_defs = true;
                                 break;
                             }
-                        }
-                        if let Some((ctor_id, ctor_args)) = self.extract_ctor_app(arena, val)? {
-                            if let Some(ConstantInfo::Ctor(cval)) = self.get_decl(ctor_id) {
+                        if let Some((ctor_id, ctor_args)) = self.extract_ctor_app(arena, val)?
+                            && let Some(ConstantInfo::Ctor(cval)) = self.get_decl(ctor_id) {
                                 let idx = (cval.num_params + field_idx) as usize;
                                 if let Some(&field_val) = ctor_args.get(idx) {
                                     self.stats.proj_reductions += 1;
@@ -811,7 +805,6 @@ impl<'a, 'c> Vm<'a, 'c> {
                                     break;
                                 }
                             }
-                        }
                         // Stuck projection: keep unwinding outer continuation frames.
                         val = if val == orig_struct {
                             orig
@@ -829,8 +822,8 @@ impl<'a, 'c> Vm<'a, 'c> {
                         self.store_whnf_cache(arena, orig_head, val, false);
                         if val == orig_head {
                             // Head is already in WHNF and wasn't `Lam`/`Const` (e.g. FVar/BVar/stuck Proj).
-                            if let ExprKind::FVar(fid) = arena.expr_kind(val) {
-                                if let Some(let_val) = k_hook.lookup_let_fvar(fid) {
+                            if let ExprKind::FVar(fid) = arena.expr_kind(val)
+                                && let Some(let_val) = k_hook.lookup_let_fvar(fid) {
                                     let mut rebuilt = let_val;
                                     for &a in &args {
                                         rebuilt = arena.mk_app(rebuilt, a);
@@ -839,7 +832,6 @@ impl<'a, 'c> Vm<'a, 'c> {
                                     unfold_defs = saved_unfold;
                                     break;
                                 }
-                            }
                             val = orig_app;
                         } else {
                             let mut rebuilt = val;
@@ -862,8 +854,8 @@ impl<'a, 'c> Vm<'a, 'c> {
                     } => {
                         let major_idx = rec.major_idx();
                         self.store_whnf_cache(arena, args[major_idx], val, true);
-                        if let ExprKind::LitStr(sid) = arena.expr_kind(val) {
-                            if let Some(expanded) = string_lit_to_ctor(
+                        if let ExprKind::LitStr(sid) = arena.expr_kind(val)
+                            && let Some(expanded) = string_lit_to_ctor(
                                 arena,
                                 self.wk,
                                 sid,
@@ -884,7 +876,6 @@ impl<'a, 'c> Vm<'a, 'c> {
                                 unfold_defs = true;
                                 break;
                             }
-                        }
                         let ctor_match = match self.extract_ctor_app(arena, val)? {
                             Some(m) => Some(m),
                             None => k_hook.to_ctor_when_structure(arena, self.caches, rec, val)?,
@@ -960,8 +951,8 @@ impl<'a, 'c> Vm<'a, 'c> {
                             q_head = fn_expr;
                         }
                         q_args.reverse();
-                        if let ExprKind::Const { id, .. } = arena.expr_kind(q_head) {
-                            if (self.meta.get(id) & CM_IS_QUOT_MK) != 0 && q_args.len() == 3 {
+                        if let ExprKind::Const { id, .. } = arena.expr_kind(q_head)
+                            && (self.meta.get(id) & CM_IS_QUOT_MK) != 0 && q_args.len() == 3 {
                                 self.stats.quot_reductions += 1;
                                 let mut res = arena.mk_app(args[3], q_args[2]);
                                 for &extra in &args[6..] {
@@ -971,7 +962,6 @@ impl<'a, 'c> Vm<'a, 'c> {
                                 unfold_defs = saved_unfold;
                                 break;
                             }
-                        }
                         val = if head_whnf != orig_head {
                             let mut rebuilt = head_whnf;
                             for &a in &args {
@@ -1083,8 +1073,8 @@ impl<'a, 'c> Vm<'a, 'c> {
                                 }
                             }
                         }
-                        if (cmeta & CM_KIND_MASK) == CM_KIND_DEF && saved_unfold {
-                            if let Some(next) = self.unfold_def_app(
+                        if (cmeta & CM_KIND_MASK) == CM_KIND_DEF && saved_unfold
+                            && let Some(next) = self.unfold_def_app(
                                 arena,
                                 id,
                                 cmeta,
@@ -1097,7 +1087,6 @@ impl<'a, 'c> Vm<'a, 'c> {
                                 unfold_defs = saved_unfold;
                                 break;
                             }
-                        }
                         val = if head_whnf != orig_head {
                             let mut rebuilt = head_whnf;
                             for &a in &args {
@@ -1169,6 +1158,7 @@ impl<'a, 'c> Vm<'a, 'c> {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn unfold_def_app<K: KRuleHook>(
         &mut self,
         arena: &mut Arena,
@@ -1282,11 +1272,10 @@ impl<'a, 'c> Vm<'a, 'c> {
             ExprKind::LitNatBig(bid) => NatHead::Val(arena.get_bignat(bid).clone()),
             ExprKind::Const { id, .. } if self.wk.nat_zero == Some(id) => NatHead::Val(BigNat::ZERO),
             ExprKind::App { fn_expr, arg } => {
-                if let ExprKind::Const { id, .. } = arena.expr_kind(fn_expr) {
-                    if self.wk.nat_succ == Some(id) {
+                if let ExprKind::Const { id, .. } = arena.expr_kind(fn_expr)
+                    && self.wk.nat_succ == Some(id) {
                         return NatHead::Succ(arg);
                     }
-                }
                 NatHead::Other
             }
             _ => NatHead::Other,
@@ -1384,11 +1373,10 @@ impl<'a, 'c> Vm<'a, 'c> {
             head = fn_expr;
         }
         args.reverse();
-        if let ExprKind::Const { id, .. } = arena.expr_kind(head) {
-            if (self.meta.get(id) & CM_KIND_MASK) == CM_KIND_CTOR {
+        if let ExprKind::Const { id, .. } = arena.expr_kind(head)
+            && (self.meta.get(id) & CM_KIND_MASK) == CM_KIND_CTOR {
                 return Ok(Some((id, args)));
             }
-        }
         Ok(None)
     }
 
@@ -1799,8 +1787,7 @@ impl<'a, 'c> Vm<'a, 'c> {
                                     SCHEMA_TAIL_JUMP_MASK,
                                     SCHEMA_TAIL_JUMP_VAL,
                                 )
-                            {
-                                if let Some(ConstantInfo::Def(def)) = self.get_decl(id) {
+                                && let Some(ConstantInfo::Def(def)) = self.get_decl(id) {
                                     for a in call_args.into_iter().rev() {
                                         pending.push(a);
                                     }
@@ -1812,7 +1799,6 @@ impl<'a, 'c> Vm<'a, 'c> {
                                     pc = def.code.0 as usize;
                                     continue;
                                 }
-                            }
                             spine.extend(call_args);
                             if stack.is_empty() {
                                 spine.extend(core::mem::take(&mut pending).into_iter().rev());

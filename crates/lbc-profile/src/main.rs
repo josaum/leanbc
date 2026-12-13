@@ -979,8 +979,8 @@ fn run_extension_pack_report(
     let mut core_opcodes = [0u8; CORE_TAG_COUNT];
     core_opcodes.copy_from_slice(&best_codes[..CORE_TAG_COUNT]);
     let mut holland_schemas = [(0u8, 0u8); 8];
-    for p in 0..8 {
-        holland_schemas[p] = (
+    for (p, slot) in holland_schemas.iter_mut().enumerate() {
+        *slot = (
             best_sc.decoders[p].schema_mask,
             best_sc.decoders[p].schema_tmpl & best_sc.decoders[p].schema_mask,
         );
@@ -1744,8 +1744,8 @@ fn run_cli() -> Result<(), String> {
                     r.total_ms,
                 );
             }
-            if let Some(best) = report.runs.last() {
-                if !best.sample_solved.is_empty() {
+            if let Some(best) = report.runs.last()
+                && !best.sample_solved.is_empty() {
                     println!("\n  Sample kernel-verified bytecode proofs synthesized from scratch ({}):", best.ranker.label());
                     for (tname, nodes, prem) in &best.sample_solved {
                         match prem {
@@ -1754,7 +1754,6 @@ fn run_cli() -> Result<(), String> {
                         }
                     }
                 }
-            }
             println!();
         }
         if !lejepa_mode && !pack_mode {

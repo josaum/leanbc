@@ -5,7 +5,7 @@ use lbc_olean::{
     CompileOptions, ModuleLoader, OleanReader, OleanStreamSession, compile_module_to_bundle,
     default_lean_search_paths,
 };
-use std::io::Read;
+use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
@@ -16,6 +16,7 @@ fn usage() {
          USAGE:\n\
            leanbc stream  <file.olean | -> [-q|--quiet] [--no-verify] [--no-analyze] [--lean-path <dir>]\n\
            leanbc audit   <file.olean> [--skeleton <out.lean>] [--cone <ConstName>] [--axioms <ConstName>]... [-q|--quiet] [--lean-path <dir>]\n\
+           leanbc corpus  <file.olean>... [--list <paths.txt>] [--jsonl <out.jsonl>] [--continue-on-error] [--no-verify] [-q|--quiet] [--lean-path <dir>]...\n\
            leanbc check   <file.lbc | file.olean> [-q|--quiet] [--no-imports] [--lean-path <dir>]\n\
            leanbc compile <file.olean> [-o <out.lbc>] [--no-imports] [--lean-path <dir>]\n\
            leanbc inspect <file.olean>\n\
@@ -33,6 +34,7 @@ fn main() {
     let res = match args[0].as_str() {
         "stream" => cmd_stream(&args[1..]),
         "audit" => cmd_audit(&args[1..]),
+        "corpus" => cmd_corpus(&args[1..]),
         "inspect" => cmd_inspect(&args[1..]),
         "compile" => cmd_compile(&args[1..]),
         "check" => cmd_check(&args[1..]),
@@ -54,19 +56,18 @@ fn main() {
 /// all `.lake/packages/*/.lake/build/lib/lean` Lake dependencies (Mathlib, Batteries, Aesop, Qq, ...),
 /// and the active Lean toolchain's `lib/lean`.
 fn discover_search_paths(path: &Path, mut search_paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && !search_paths.contains(&parent.to_path_buf()) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty() && !search_paths.contains(&parent.to_path_buf()) {
             search_paths.push(parent.to_path_buf());
         }
-    }
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     for anc in canon.ancestors() {
         if anc.ends_with("lib/lean") && !search_paths.contains(&anc.to_path_buf()) {
             search_paths.push(anc.to_path_buf());
         }
         let pkg_dir = anc.join(".lake/packages");
-        if pkg_dir.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&pkg_dir) {
+        if pkg_dir.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&pkg_dir) {
                 for ent in entries.flatten() {
                     let lib = ent.path().join(".lake/build/lib/lean");
                     if lib.is_dir() && !search_paths.contains(&lib) {
@@ -74,7 +75,6 @@ fn discover_search_paths(path: &Path, mut search_paths: Vec<PathBuf>) -> Vec<Pat
                     }
                 }
             }
-        }
     }
     for p in default_lean_search_paths() {
         if !search_paths.contains(&p) {
@@ -85,6 +85,243 @@ fn discover_search_paths(path: &Path, mut search_paths: Vec<PathBuf>) -> Vec<Pat
 }
 
 /// 100% streaming, in-memory, zero-AST, zero-trace compile + analyze + proofcheck.
+fn json_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Corpus-scale multi-module streaming verifier & axiom auditor:
+/// pins the shared `Init + Mathlib + PaperLib` base spine ONCE in `OleanStreamSession`
+/// and verifies each subsequent target module's incremental delta in milliseconds with O(1) apoptosis.
+fn cmd_corpus(args: &[String]) -> Result<(), String> {
+    let mut targets: Vec<PathBuf> = Vec::new();
+    let mut extra_paths: Vec<PathBuf> = Vec::new();
+    let mut jsonl_out: Option<PathBuf> = None;
+    let mut continue_on_error = false;
+    let mut verify = true;
+    let mut quiet = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-q" | "--quiet" => quiet = true,
+            "--no-verify" => verify = false,
+            "--continue-on-error" => continue_on_error = true,
+            "--list" => {
+                i += 1;
+                let list_path = args.get(i).ok_or("missing <paths.txt> after --list")?;
+                let txt = std::fs::read_to_string(list_path)
+                    .map_err(|e| format!("{list_path}: {e}"))?;
+                for line in txt.lines() {
+                    let trimmed = line.trim();
+                    if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                        targets.push(PathBuf::from(trimmed));
+                    }
+                }
+            }
+            "--jsonl" => {
+                i += 1;
+                jsonl_out = Some(PathBuf::from(
+                    args.get(i).ok_or("missing <out.jsonl> after --jsonl")?,
+                ));
+            }
+            "--lean-path" => {
+                i += 1;
+                extra_paths.push(PathBuf::from(
+                    args.get(i).ok_or("missing <dir> after --lean-path")?,
+                ));
+            }
+            other if other.starts_with('-') => return Err(format!("unexpected flag `{other}`")),
+            p => targets.push(PathBuf::from(p)),
+        }
+        i += 1;
+    }
+
+    if targets.is_empty() {
+        return Err("corpus requires at least one <file.olean> or --list <paths.txt>".into());
+    }
+
+    let mut search_paths = extra_paths;
+    for t in &targets {
+        search_paths = discover_search_paths(t, search_paths);
+    }
+    let mut jsonl_writer = match jsonl_out.as_ref() {
+        Some(p) => {
+            let f = std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            Some(BufWriter::new(f))
+        }
+        None => None,
+    };
+
+    let mut sess = OleanStreamSession::new(VerifyOptions::default());
+    sess.verify_enabled = verify;
+    sess.analyze_enabled = true;
+    sess.digest_enabled = true;
+
+    let total_t0 = Instant::now();
+    let mut ok_targets = 0usize;
+    let mut err_targets = 0usize;
+    let mut tmp_ax = Vec::new();
+
+    for (idx, target) in targets.iter().enumerate() {
+        let prev_mods = sess.summary.modules_streamed;
+        let prev_ver = sess.summary.decls_verified;
+        let prev_pruned = sess.summary.total_exprs_pruned;
+        let t0 = Instant::now();
+        let res = sess.stream_module_graph_incremental(target, &search_paths);
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+
+        match res {
+            Ok(s) => {
+                ok_targets += 1;
+                let d_mods = s.modules_streamed.saturating_sub(prev_mods);
+                let d_ver = s.decls_verified.saturating_sub(prev_ver);
+                let d_pruned = s.total_exprs_pruned.saturating_sub(prev_pruned);
+
+                let mut entry_thms = 0usize;
+                let mut entry_defs = 0usize;
+                let mut entry_axioms = 0usize;
+                let mut sorry_cnt = 0usize;
+                let mut custom_ax_names = std::collections::BTreeSet::new();
+
+                for &cid in &sess.last_module_consts {
+                    match &sess.decls[cid.0 as usize] {
+                        lbc_isa::ConstantInfo::Thm(_) => entry_thms += 1,
+                        lbc_isa::ConstantInfo::Def(_) => entry_defs += 1,
+                        lbc_isa::ConstantInfo::Axiom(_) => entry_axioms += 1,
+                        _ => {}
+                    }
+                    if let Some(d) = sess.corpus.get(cid) {
+                        if (d.flags & decl_flags::USES_SORRY) != 0 {
+                            sorry_cnt += 1;
+                        }
+                        if (d.flags & decl_flags::USES_CUSTOM_AXIOM) != 0 {
+                            tmp_ax.clear();
+                            d.taint.custom_axiom_indices(&mut tmp_ax);
+                            for &ax_i in &tmp_ax {
+                                if let Some(&ax_cid) = sess.corpus.custom_axioms.get(ax_i) {
+                                    custom_ax_names.insert(
+                                        sess.arena.format_name(sess.decls[ax_cid.0 as usize].header().name),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if !quiet {
+                    println!(
+                        "[{}/{}] OK {:>8.1} ms | +{:>4} mods +{:>6} ver +{:>9} pruned | entry={} (thms={} defs={} ax={}) | sorry={} custom_ax={} | {}",
+                        idx + 1,
+                        targets.len(),
+                        elapsed_ms,
+                        d_mods,
+                        d_ver,
+                        d_pruned,
+                        sess.last_module_consts.len(),
+                        entry_thms,
+                        entry_defs,
+                        entry_axioms,
+                        sorry_cnt,
+                        custom_ax_names.len(),
+                        target.display(),
+                    );
+                    if !custom_ax_names.is_empty() {
+                        let preview: Vec<&str> = custom_ax_names.iter().take(6).map(String::as_str).collect();
+                        println!("       CUSTOM_AXIOMS ({}): [{}]", custom_ax_names.len(), preview.join(", "));
+                    }
+                    let _ = std::io::stdout().flush();
+                }
+                if let Some(w) = jsonl_writer.as_mut() {
+                    let ax_json: Vec<String> = custom_ax_names.iter().map(|a| json_escape(a)).collect();
+                    writeln!(
+                        w,
+                        "{{\"target\":{},\"status\":\"ok\",\"elapsed_ms\":{:.2},\"delta_modules\":{},\"delta_verified\":{},\"delta_pruned\":{},\"entry_decls\":{},\"entry_thms\":{},\"entry_defs\":{},\"entry_axioms\":{},\"sorry\":{},\"custom_axioms\":[{}],\"total_perm_exprs\":{}}}",
+                        json_escape(&target.display().to_string()),
+                        elapsed_ms,
+                        d_mods,
+                        d_ver,
+                        d_pruned,
+                        sess.last_module_consts.len(),
+                        entry_thms,
+                        entry_defs,
+                        entry_axioms,
+                        sorry_cnt,
+                        ax_json.join(","),
+                        s.expr_nodes,
+                    )
+                    .map_err(|e| format!("jsonl write error: {e}"))?;
+                    w.flush().map_err(|e| format!("jsonl flush error: {e}"))?;
+                }
+            }
+            Err(e) => {
+                err_targets += 1;
+                if !quiet {
+                    eprintln!(
+                        "[{}/{}] ERR {:>8.1} ms | {} | {}",
+                        idx + 1,
+                        targets.len(),
+                        elapsed_ms,
+                        target.display(),
+                        e,
+                    );
+                }
+                if let Some(w) = jsonl_writer.as_mut() {
+                    writeln!(
+                        w,
+                        "{{\"target\":{},\"status\":\"error\",\"elapsed_ms\":{:.2},\"error\":{}}}",
+                        json_escape(&target.display().to_string()),
+                        elapsed_ms,
+                        json_escape(&e.to_string()),
+                    )
+                    .map_err(|we| format!("jsonl write error: {we}"))?;
+                    w.flush().map_err(|we| format!("jsonl flush error: {we}"))?;
+                }
+                if !continue_on_error {
+                    return Err(format!("{}: {e}", target.display()));
+                }
+            }
+        }
+    }
+
+    if let Some(w) = jsonl_writer.as_mut() {
+        w.flush().map_err(|e| format!("jsonl flush error: {e}"))?;
+    }
+    let total_ms = total_t0.elapsed().as_secs_f64() * 1000.0;
+    if !quiet {
+        let s = sess.summary;
+        println!(
+            "CORPUS SUMMARY | targets_ok={}/{} (err={}) | total_ms={:.1} | unique_modules={} (+{} priv) | verified={} | perm_exprs={} pruned={}",
+            ok_targets,
+            targets.len(),
+            err_targets,
+            total_ms,
+            s.modules_streamed,
+            s.private_parts_streamed,
+            s.decls_verified,
+            s.expr_nodes,
+            s.total_exprs_pruned,
+        );
+    }
+    if err_targets > 0 {
+        return Err(format!("{err_targets} corpus target(s) failed verification"));
+    }
+    Ok(())
+}
+
 fn cmd_stream(args: &[String]) -> Result<(), String> {
     let mut input: Option<String> = None;
     let mut quiet = false;
@@ -505,11 +742,10 @@ fn parse_compile_flags(
     }
     let inp = input.ok_or("missing input file path")?;
     let mut search_paths = extra_paths;
-    if let Some(parent) = inp.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = inp.parent()
+        && !parent.as_os_str().is_empty() {
             search_paths.push(parent.to_path_buf());
         }
-    }
     for p in default_lean_search_paths() {
         if !search_paths.contains(&p) {
             search_paths.push(p);
@@ -632,11 +868,10 @@ fn cmd_disasm(args: &[String]) -> Result<(), String> {
     let mut shown = 0usize;
     for d in &bundle.decls {
         let name = bundle.arena.format_name(d.header().name);
-        if let Some(f) = filter {
-            if !name.contains(f) {
+        if let Some(f) = filter
+            && !name.contains(f) {
                 continue;
             }
-        }
         if let lbc_isa::ConstantInfo::Def(def) = d {
             println!("=== def {name} (#c{}, hints={:?}) ===", def.header.id.0, def.hints);
             print!("{}", disasm_chunk(&bundle.code, def.code, 64));
@@ -678,8 +913,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mods = loader
         .load_with_imports(&input)
         .map_err(|e| e.to_string())?;
-    let mut raw_mem_modules: Vec<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> =
-        Vec::with_capacity(mods.len());
+    type RawMemModule = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+    let mut raw_mem_modules: Vec<RawMemModule> = Vec::with_capacity(mods.len());
     let mut total_olean_bytes = 0usize;
     for m in &mods {
         let pub_b = std::fs::read(&m.path).map_err(|e| e.to_string())?;

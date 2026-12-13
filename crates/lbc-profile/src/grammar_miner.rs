@@ -63,7 +63,7 @@ impl GrammarRule {
         };
         match root_tag {
             4 => p |= op_props::IS_APP_FAMILY,
-            5 | 6 | 7 => p |= op_props::HAS_BINDER,
+            5..=7 => p |= op_props::HAS_BINDER,
             8 => p |= op_props::IS_STRUCTURAL_PROJ,
             _ => {}
         }
@@ -568,12 +568,12 @@ pub fn mine_and_certify_dag_repair(
             };
 
             let mut mlen = 0usize;
-            for i in 0..p_len {
+            for (i, &ph) in p_holes_tmp.iter().enumerate().take(p_len) {
                 if i == slot_idx {
                     merged_tmp[mlen..mlen + c_len].copy_from_slice(&c_holes_tmp[..c_len]);
                     mlen += c_len;
                 } else {
-                    merged_tmp[mlen] = p_holes_tmp[i];
+                    merged_tmp[mlen] = ph;
                     mlen += 1;
                 }
             }

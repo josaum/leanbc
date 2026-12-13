@@ -40,7 +40,7 @@ impl RawExprNode {
     #[inline(always)]
     pub fn children(&self, out: &mut [u32; 3]) -> usize {
         match self.tag {
-            4 | 5 | 6 => {
+            4..=6 => {
                 out[0] = self.a;
                 out[1] = self.b;
                 2
@@ -649,8 +649,8 @@ pub fn decode_lbc2_dag(bytes: &[u8]) -> Result<DecodedLbc2Dag, PackError> {
         } else {
             let rule = &rules[(kind as usize) - CORE_TAG_COUNT];
             let hc = rule.hole_count as usize;
-            for h in 0..hc {
-                hole_buf[h] = resolve_ref(&mut rd, cur_slot, &slot_expr)?;
+            for slot in hole_buf.iter_mut().take(hc) {
+                *slot = resolve_ref(&mut rd, cur_slot, &slot_expr)?;
             }
             let mut sp = 0usize;
             for &p in &rule.nodes {

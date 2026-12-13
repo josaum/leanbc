@@ -36,13 +36,12 @@ impl Deref for FileBytes {
 impl Drop for FileBytes {
     fn drop(&mut self) {
         #[cfg(unix)]
-        if let Self::Mapped { ptr, len } = *self {
-            if len > 0 && !ptr.is_null() {
+        if let Self::Mapped { ptr, len } = *self
+            && len > 0 && !ptr.is_null() {
                 unsafe {
                     let _ = unix_sys::munmap(ptr as *mut core::ffi::c_void, len);
                 }
             }
-        }
     }
 }
 
@@ -126,7 +125,7 @@ mod tests {
 
         let payload: Vec<u8> = (0..8192u32).map(|i| (i.wrapping_mul(31) & 0xFF) as u8).collect();
         std::fs::write(&p_data, &payload).expect("write test payload");
-        std::fs::write(&p_empty, &[]).expect("write empty file");
+        std::fs::write(&p_empty, []).expect("write empty file");
 
         let fb = read_file(&p_data).expect("read_file payload");
         assert_eq!(&*fb, payload.as_slice());

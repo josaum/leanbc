@@ -121,8 +121,8 @@ impl BigNat {
         let lb = other.limbs_as_slice(&mut sb);
         let mut out = Vec::with_capacity(la.len());
         let mut borrow = 0u128;
-        for i in 0..la.len() {
-            let av = la[i] as u128;
+        for (i, &limb_a) in la.iter().enumerate() {
+            let av = limb_a as u128;
             let bv = (*lb.get(i).unwrap_or(&0) as u128) + borrow;
             if av >= bv {
                 out.push((av - bv) as u64);
@@ -212,7 +212,7 @@ impl BigNat {
         }
         // Binary long division for multi-limb divisor.
         let bits = self.bit_len();
-        let mut q_limbs = vec![0u64; (bits + 63) / 64];
+        let mut q_limbs = vec![0u64; bits.div_ceil(64)];
         let mut rem = Self::ZERO;
         for i in (0..bits).rev() {
             rem = rem.shl_usize(1);
@@ -280,11 +280,10 @@ impl BigNat {
         if self.is_zero() || shift == 0 {
             return self.clone();
         }
-        if let Self::Small(v) = *self {
-            if shift < 64 && (v >> (64 - shift)) == 0 {
+        if let Self::Small(v) = *self
+            && shift < 64 && (v >> (64 - shift)) == 0 {
                 return Self::Small(v << shift);
             }
-        }
         let word_shift = shift / 64;
         let bit_shift = shift % 64;
         let mut sa = [0u64; 1];
@@ -325,9 +324,7 @@ impl BigNat {
         }
         let mut out = vec![0u64; la.len() - word_shift];
         if bit_shift == 0 {
-            for i in 0..out.len() {
-                out[i] = la[i + word_shift];
-            }
+            out.copy_from_slice(&la[word_shift..]);
         } else {
             for i in 0..out.len() {
                 let lo = la[i + word_shift] >> bit_shift;

@@ -201,6 +201,7 @@ fn match_rule_for_chain(
 }
 
 #[inline(always)]
+#[allow(clippy::too_many_arguments)]
 fn encode_ref_sym(
     cslot: u32,
     cur_slot: u32,
@@ -273,7 +274,7 @@ fn decode_ref_sym(
     }
     if sym < REF_BRA_BASE {
         let exp = sym - REF_KET_BASE;
-        let nbits = if exp <= 1 { 0 } else { exp - 1 };
+        let nbits = exp.saturating_sub(1);
         let mant = bits.read_bits(nbits)? as u32;
         let v = napier_join_u32(exp, mant);
         let delta = v.checked_add(2).ok_or(PackError::VarintOverflow)?;
@@ -293,7 +294,7 @@ fn decode_ref_sym(
     if exp > 32 {
         return Err(PackError::InvalidRule("Napier Bra ref exponent > 32"));
     }
-    let nbits = if exp <= 1 { 0 } else { exp - 1 };
+    let nbits = exp.saturating_sub(1);
     let mant = bits.read_bits(nbits)? as u32;
     let cslot = napier_join_u32(exp, mant);
     if cslot >= cur_slot {
@@ -320,7 +321,7 @@ fn decode_napier_u32(exp: u8, bits: &mut BitReader<'_>) -> Result<u32, PackError
     if exp > 32 {
         return Err(PackError::InvalidRule("Napier u32 exponent > 32"));
     }
-    let nbits = if exp <= 1 { 0 } else { exp - 1 };
+    let nbits = exp.saturating_sub(1);
     let mant = bits.read_bits(nbits)? as u32;
     Ok(napier_join_u32(exp, mant))
 }
@@ -337,7 +338,7 @@ fn decode_napier_u64(exp: u8, bits: &mut BitReader<'_>) -> Result<u64, PackError
     if exp > 64 {
         return Err(PackError::InvalidRule("Napier u64 exponent > 64"));
     }
-    let nbits = if exp <= 1 { 0 } else { exp - 1 };
+    let nbits = exp.saturating_sub(1);
     let mant = bits.read_bits(nbits)?;
     Ok(napier_join_u64(exp, mant))
 }
@@ -1058,7 +1059,7 @@ pub fn decode_lbc3_chained(bytes: &[u8]) -> Result<DecodedLbc3Dag, PackError> {
         } else {
             let rule = &rules[(kind as usize) - CORE_TAG_COUNT];
             let hc = rule.hole_count as usize;
-            for h in 0..hc {
+            for (h, slot) in hole_buf.iter_mut().enumerate().take(hc) {
                 let cslot = if h == 0 || !split_maxwell {
                     decode_ref_sym(
                         next_u8(&ch_ref_primary, &mut p_ref_i)?,
@@ -1076,7 +1077,7 @@ pub fn decode_lbc3_chained(bytes: &[u8]) -> Result<DecodedLbc3Dag, PackError> {
                         &mut bits,
                     )?
                 };
-                hole_buf[h] = slot_expr[cslot as usize];
+                *slot = slot_expr[cslot as usize];
             }
             let mut sp = 0usize;
             for &p in &rule.nodes {

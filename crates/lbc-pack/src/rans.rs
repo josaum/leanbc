@@ -146,10 +146,10 @@ pub fn rans_encode_channel(symbols: &[u8], out: &mut Vec<u8>) -> RansChannelStat
         };
     }
 
-    for s in 0..256 {
-        if freqs[s] > 0 {
+    for (s, &freq) in freqs.iter().enumerate() {
+        if freq > 0 {
             out.push(s as u8);
-            write_uleb32(out, (freqs[s] - 1) as u32);
+            write_uleb32(out, (freq - 1) as u32);
         }
     }
     let header_bytes = out.len() - start_len;

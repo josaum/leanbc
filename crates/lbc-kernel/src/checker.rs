@@ -444,13 +444,11 @@ impl<'a, 's> TypeChecker<'a, 's> {
         if !head_ok || params.len() != cval.num_params as usize {
             return None;
         }
-        if let Ok(s_ty) = self.infer_type_only(major_ty_whnf) {
-            if let Ok(u) = self.ensure_sort(s_ty) {
-                if level::is_zero(self.arena, u) {
+        if let Ok(s_ty) = self.infer_type_only(major_ty_whnf)
+            && let Ok(u) = self.ensure_sort(s_ty)
+                && level::is_zero(self.arena, u) {
                     return None;
                 }
-            }
-        }
         let mut ctor_args = Vec::with_capacity((cval.num_params + cval.num_fields) as usize);
         ctor_args.extend_from_slice(&params);
         for i in 0..cval.num_fields {
@@ -579,8 +577,8 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 while let ExprKind::App { fn_expr, .. } = self.arena.expr_kind(head) {
                     head = fn_expr;
                 }
-                if let ExprKind::FVar(fid) = self.arena.expr_kind(head) {
-                    if let Some(LocalDecl { val: Some(v), .. }) = self
+                if let ExprKind::FVar(fid) = self.arena.expr_kind(head)
+                    && let Some(LocalDecl { val: Some(v), .. }) = self
                         .scratch
                         .lctx
                         .iter()
@@ -596,13 +594,12 @@ impl<'a, 's> TypeChecker<'a, 's> {
                         cur = rebuilt;
                         continue;
                     }
-                }
             }
             break Ok(next);
         };
         self.fuel = vm.fuel;
         let s = vm.stats;
-        drop(vm);
+        let _ = vm;
         self.add_vm_stats(s);
         if let Ok(res) = result {
             if unfold_defs {
@@ -1108,11 +1105,9 @@ impl<'a, 's> TypeChecker<'a, 's> {
             if t == s {
                 if let (Some((c1, c2)), Some(ut), Some(us)) =
                     (pending_couple, unfolded_t_const, unfolded_s_const)
-                {
-                    if ut == c1 && us == c2 {
+                    && ut == c1 && us == c2 {
                         self.scratch.adaptive.co_unfold.record(c1, c2);
                     }
-                }
                 return Ok(true);
             }
             if self.try_string_lit_expansion(t, s)? {
@@ -1126,11 +1121,9 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     if self.try_same_head_args(t, s)? {
                         if let (Some((c1, c2)), Some(ut), Some(us)) =
                             (pending_couple, unfolded_t_const, unfolded_s_const)
-                        {
-                            if ut == c1 && us == c2 {
+                            && ut == c1 && us == c2 {
                                 self.scratch.adaptive.co_unfold.record(c1, c2);
                             }
-                        }
                         return Ok(true);
                     }
                     break;
@@ -1155,22 +1148,20 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     // or unfold a `CM_IS_NAT_BUILTIN` prematurely: unfolding `Nat.sub` in lockstep
                     // with `Sub.sub` steps right past their meeting point `Nat.sub` into `Nat.brecOn`!
                     if pt.should_unfold_before(ps) {
-                        if let (Some(c1), Some(c2)) = (cid_t, cid_s) {
-                            if c1 != c2 && pending_couple.is_none() {
+                        if let (Some(c1), Some(c2)) = (cid_t, cid_s)
+                            && c1 != c2 && pending_couple.is_none() {
                                 pending_couple = Some((c1, c2));
                             }
-                        }
                         if unfolded_t_const.is_none() {
                             unfolded_t_const = cid_t;
                         }
                         t = self.unfold_one(t)?;
                         t = self.whnf_core(t)?;
                     } else if ps.should_unfold_before(pt) {
-                        if let (Some(c1), Some(c2)) = (cid_t, cid_s) {
-                            if c1 != c2 && pending_couple.is_none() {
+                        if let (Some(c1), Some(c2)) = (cid_t, cid_s)
+                            && c1 != c2 && pending_couple.is_none() {
                                 pending_couple = Some((c1, c2));
                             }
-                        }
                         if unfolded_s_const.is_none() {
                             unfolded_s_const = cid_s;
                         }
@@ -1189,18 +1180,15 @@ impl<'a, 's> TypeChecker<'a, 's> {
                         {
                             if let (Some((c1, c2)), Some(ut), Some(us)) =
                                 (pending_couple, unfolded_t_const, unfolded_s_const)
-                            {
-                                if ut == c1 && us == c2 {
+                                && ut == c1 && us == c2 {
                                     self.scratch.adaptive.co_unfold.record(c1, c2);
                                 }
-                            }
                             return Ok(true);
                         }
-                        if let (Some(c1), Some(c2)) = (cid_t, cid_s) {
-                            if c1 != c2 && self.scratch.adaptive.co_unfold.is_coupled(c1, c2) {
+                        if let (Some(c1), Some(c2)) = (cid_t, cid_s)
+                            && c1 != c2 && self.scratch.adaptive.co_unfold.is_coupled(c1, c2) {
                                 self.scratch.adaptive.metrics.co_unfold_hits += 1;
                             }
-                        }
                         if unfolded_t_const.is_none() {
                             unfolded_t_const = cid_t;
                         }
@@ -1217,15 +1205,12 @@ impl<'a, 's> TypeChecker<'a, 's> {
         }
 
         let eq = self.is_def_eq_whnf(t, s)?;
-        if eq {
-            if let (Some((c1, c2)), Some(ut), Some(us)) =
+        if eq
+            && let (Some((c1, c2)), Some(ut), Some(us)) =
                 (pending_couple, unfolded_t_const, unfolded_s_const)
-            {
-                if ut == c1 && us == c2 {
+                && ut == c1 && us == c2 {
                     self.scratch.adaptive.co_unfold.record(c1, c2);
                 }
-            }
-        }
         Ok(eq)
     }
 
@@ -1244,9 +1229,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 }
             }
             ExprKind::Const { id, .. } => {
-                if self.get_decl(id).is_none() {
-                    return None;
-                }
+                self.get_decl(id)?;
                 let m = self.meta.get(id);
                 if (m & CM_KIND_MASK) == CM_KIND_DEF {
                     Some((DeltaPrio::Def(meta_hints(m)), Some(id)))
@@ -1304,7 +1287,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                 let unfolded = vm.unfold_def_step(self.arena, id, &lvls, &args, &mut khook)?;
                 self.fuel = vm.fuel;
                 let s = vm.stats;
-                drop(vm);
+                let _ = vm;
                 self.add_vm_stats(s);
                 Ok(unfolded.unwrap_or(e))
             }
@@ -1639,14 +1622,11 @@ impl<'a, 's> TypeChecker<'a, 's> {
         }
         if let (Some(succ_id), ExprKind::App { fn_expr, arg }) =
             (self.wk.nat_succ, self.arena.expr_kind(other))
-        {
-            if let ExprKind::Const { id, .. } = self.arena.expr_kind(fn_expr) {
-                if id == succ_id {
+            && let ExprKind::Const { id, .. } = self.arena.expr_kind(fn_expr)
+                && id == succ_id {
                     let pred_expr = self.arena.mk_lit_nat(n.pred());
                     return self.is_def_eq(pred_expr, arg);
                 }
-            }
-        }
         Ok(false)
     }
 
@@ -2143,11 +2123,10 @@ pub fn verify_decl_in_scratch(
         match tc.verify_decl(decl, idx, opts) {
             Ok(()) => Ok(()),
             Err(mut err) => {
-                if let KernelError::Vm { const_name, .. } = &mut err {
-                    if const_name.is_empty() {
+                if let KernelError::Vm { const_name, .. } = &mut err
+                    && const_name.is_empty() {
                         *const_name = tc.arena.format_name(decl.header().name);
                     }
-                }
                 Err(err)
             }
         }
@@ -2231,7 +2210,7 @@ pub fn verify_all_topological<F: FnMut(&Arena, usize)>(
 ) -> Result<usize, KernelError> {
     let n = decls.len();
     let mut state: Vec<u8> = alloc::vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = verified
-    let mut verified_bits: Vec<u64> = alloc::vec![0u64; (n + 63) / 64 + 1];
+    let mut verified_bits: Vec<u64> = alloc::vec![0u64; n.div_ceil(64) + 1];
     let mut stack: Vec<usize> = Vec::with_capacity(64);
     let mut count = 0usize;
 

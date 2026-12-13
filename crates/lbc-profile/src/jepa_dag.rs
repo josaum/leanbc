@@ -1,3 +1,4 @@
+#![allow(clippy::needless_range_loop)]
 //! Pre-apoptosis flat post-order DAG exporter (`.lbcj`) and zero-dependency
 //! structural Post-Order DAG LeJEPA + Stratified 17-point Epps–Pulley SIGReg.
 //!
@@ -898,7 +899,7 @@ impl DagEncoder {
                 let r1 = &self.e_const[b1 * h..(b1 + 1) * h];
                 let r2 = &self.e_const[b2 * h..(b2 + 1) * h];
                 for j in 0..h {
-                    acc[j] += 0.70710678 * (r1[j] + s2 * r2[j]);
+                    acc[j] += core::f64::consts::FRAC_1_SQRT_2 * (r1[j] + s2 * r2[j]);
                 }
             } else if node.op == 0 {
                 let bb = (node.aux as usize).min(BVAR_BUCKETS - 1);
@@ -1042,7 +1043,7 @@ impl DagEncoder {
             if node.op == 3 || node.op == 8 {
                 let (b1, b2, s2) = Self::const_buckets2(node.aux);
                 for j in 0..h {
-                    let g = 0.70710678 * delta[j];
+                    let g = core::f64::consts::FRAC_1_SQRT_2 * delta[j];
                     grad.e_const[b1 * h + j] += g;
                     grad.e_const[b2 * h + j] += s2 * g;
                 }
@@ -1264,6 +1265,7 @@ impl EppsPulley17 {
         total
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn loss_and_grad_subset(
         &self,
         z: &[f64],
@@ -1664,7 +1666,7 @@ fn evaluate_dag_lejepa(
         let is_unused = (decl.decl_flags & DECL_FLAG_UNUSED_HYP) != 0;
         if !is_unused {
             normal_stride += 1;
-            if nat_normal_res.len() >= 1_500 || (dataset.decls.len() > 6_000 && normal_stride % 8 != 0) {
+            if nat_normal_res.len() >= 1_500 || (dataset.decls.len() > 6_000 && !normal_stride.is_multiple_of(8)) {
                 continue;
             }
         }
@@ -2701,7 +2703,7 @@ mod tests {
 
     fn mk_synthetic_node(op: u8, c0: u32, c1: u32, aux: u32) -> LbcjNode {
         let arity = match op {
-            4 | 5 | 6 => 2,
+            4..=6 => 2,
             7 => 3,
             8 => 1,
             _ => 0,
