@@ -131,7 +131,11 @@ python3 scripts/kernel_arena.py target/release/leanbc --seed 0 --start 5 --pairs
 python3 -m unittest discover -s scripts -p 'test_kernel*.py'
 ```
 
-The runner checks the archive SHA-256. It compares each original export with
+The runner verifies a pinned SHA-256 over the 238 ordered export paths and
+contents before replaying any case. Each UTF-8 path and each payload has a
+big-endian length prefix (4 and 8 bytes respectively). Repacking the tarball
+with new timestamps preserves the digest. Changing a verdict directory,
+case order or proof changes it. The runner compares each original export with
 `leanchecker --from-export`, then verifies the converted `.olean` and compiled
 `.lbc` with LeanBC. The compiler must reject all six duplicate-name inputs before
 writing a bundle. Negative cases also exercise standalone verification. Twelve

@@ -1,7 +1,9 @@
 """Regression tests for the differential runner, independent of the Lean toolchain."""
 import argparse
+import io
 import json
 import sys
+import tarfile
 import unittest
 
 import kernel_arena as arena
@@ -57,6 +59,35 @@ class DifferentialTests(unittest.TestCase):
             arena.check_mutation("lean", "while replaying declaration 'helper'", "dependent")
         with self.assertRaisesRegex(RuntimeError, "wrong stream rejection"):
             arena.check_mutation("stream", "type mismatch in `candidate`", "instantiation")
+
+    def test_archive_pin_covers_exports_and_order_but_ignores_repacking(self):
+        def fingerprint(entries, timestamp=0):
+            raw = io.BytesIO()
+            with tarfile.open(fileobj=raw, mode="w:gz") as archive:
+                for name, content in entries:
+                    info = tarfile.TarInfo(name)
+                    info.mtime = timestamp
+                    if content is None:
+                        info.type = tarfile.SYMTYPE
+                        info.linkname = "good/a.ndjson"
+                        archive.addfile(info)
+                    else:
+                        info.size = len(content)
+                        archive.addfile(info, io.BytesIO(content))
+            raw.seek(0)
+            with tarfile.open(fileobj=raw, mode="r:gz") as archive:
+                return arena.exports_digest(archive)
+
+        a = ("good/a.ndjson", b"one")
+        b = ("bad/b.ndjson", b"two")
+        expected = fingerprint([a, b])
+        self.assertEqual(fingerprint([a, b], timestamp=12345), expected)
+        for entries in ([b, a], [a], [a, b, b], [a, ("good/b.ndjson", b"two")],
+                        [a, ("bad/b.ndjson", b"too")]):
+            with self.subTest(entries=entries):
+                self.assertNotEqual(fingerprint(entries), expected)
+        with self.assertRaises(ValueError):
+            fingerprint([a, ("bad/b.ndjson", None)])
 
     def test_shard_range(self):
         self.assertEqual(arena.shard("2/3"), (2, 3))

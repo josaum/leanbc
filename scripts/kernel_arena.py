@@ -14,7 +14,11 @@ import time
 from kernel_cases import binder_variant, generate
 
 FIXTURES = Path(__file__).resolve().parents[1] / "tests" / "kernel-arena"
-ARCHIVE_SHA256 = "11ac498471937f0387e10dc9b29f78492450a8845fffb8fece51f113d41377d2"
+# Derived from the reviewed 11ac4984... archive. Upstream rebuilds the tar
+# headers on publication, but names, verdicts, sharding order and bytes matter.
+EXPORTS_SHA256 = "10687d23865aa11a0574de5990503633cf329d2596cb957210b7fca468dc2dee"
+EXPORT_COUNT = 238
+EXPORT_BYTES = 56_138_813
 DUPLICATES = {
     "tutorial/132_dup_defs", "tutorial/133_dup_ind_def", "tutorial/134_dup_ctor_def",
     "tutorial/135_dup_rec_def", "tutorial/138_dup_ctor_rec", "tutorial/139_DupConCon",
@@ -272,10 +276,32 @@ def build_bridge(root):
     return lean
 
 
+def exports_digest(archive):
+    """Hash length-prefixed paths and file contents in replay order."""
+    digest = hashlib.sha256()
+    total = 0
+    for position, entry in enumerate(archive):
+        total += entry.size
+        if (entry.type not in (tarfile.REGTYPE, tarfile.AREGTYPE) or entry.issparse()
+                or entry.size < 0 or total > EXPORT_BYTES or position >= EXPORT_COUNT):
+            raise ValueError(f"unexpected Arena entry {entry.name!r}")
+        name = entry.name.encode("utf-8")
+        digest.update(len(name).to_bytes(4, "big"))
+        digest.update(name)
+        digest.update(entry.size.to_bytes(8, "big"))
+        with archive.extractfile(entry) as data:
+            for chunk in iter(lambda: data.read(1024 * 1024), b""):
+                digest.update(chunk)
+    return digest.hexdigest()
+
+
 def replay_archive(args, source, compare):
     index, total = args.shard
     limits = json.loads((FIXTURES / "timeouts.json").read_text())
-    with tarfile.open(args.archive) as archive:
+    with tarfile.open(args.archive, mode="r:gz") as archive:
+        # Authenticate the entire snapshot before replaying even a single shard.
+        if exports_digest(archive) != EXPORTS_SHA256:
+            raise SystemExit("Unexpected Arena exports. Review the snapshot before updating its hash.")
         if args.variants and index == 1:
             for depth in (1, 4, 16, 96):
                 for valid in (True, False):
@@ -296,7 +322,7 @@ def replay_archive(args, source, compare):
             if args.variants and name == MAGMA:
                 change_magma_operation(source)
                 compare("generated/magma-add-mod-7", False)
-        if not PROBES <= seen or len(seen) != 238:
+        if not PROBES <= seen or len(seen) != EXPORT_COUNT:
             raise RuntimeError(f"incomplete archive ({len(seen)} cases)")
 
 
@@ -319,8 +345,6 @@ def main():
         parser.error("--shard requires --full")
     if args.pairs < 0 or args.start < 0 or args.lean_memory_mib <= 0:
         parser.error("invalid pair range or memory limit")
-    if args.archive and hashlib.sha256(args.archive.read_bytes()).hexdigest() != ARCHIVE_SHA256:
-        raise SystemExit("Unexpected Arena archive. Review the snapshot before updating its hash.")
     binary = args.binary.resolve()
     failed = []
     with tempfile.TemporaryDirectory() as tmp:
