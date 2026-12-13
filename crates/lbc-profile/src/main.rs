@@ -537,7 +537,7 @@ fn run_layer_c_report(
         "pinned-core .lbc v1, full 0..=255"
     };
     println!(
-        "=== LAYER C: Bit-Assignment 3-Way Ablation ({} opcodes; {}) ===",
+        "=== LAYER C: Bit-Assignment 4-Way Ablation ({} opcodes; {}) ===",
         specs.len(),
         mode_tag
     );
@@ -547,6 +547,7 @@ fn run_layer_c_report(
     );
     for (label, sc) in [
         ("Sequential (baseline)", &abl.sequential_score),
+        ("Constructive O(N)", &abl.constructive_score),
         ("Order-1 Swap SA", &abl.sa_order1_score),
         ("Order-2 Walsh SA", &abl.sa_walsh_score),
     ] {
@@ -568,11 +569,14 @@ fn run_layer_c_report(
         abl.sa_walsh_score.energy < abl.sa_order1_score.energy
     );
 
-    let (best_codes, best_score) = if abl.sa_walsh_score.energy < abl.sa_order1_score.energy {
-        (&abl.sa_walsh_codes, &abl.sa_walsh_score)
-    } else {
-        (&abl.sa_order1_codes, &abl.sa_order1_score)
-    };
+    let (best_codes, best_score) = [
+        (&abl.constructive_codes, &abl.constructive_score),
+        (&abl.sa_order1_codes, &abl.sa_order1_score),
+        (&abl.sa_walsh_codes, &abl.sa_walsh_score),
+    ]
+    .into_iter()
+    .min_by(|a, b| a.1.energy.total_cmp(&b.1.energy))
+    .unwrap();
     println!("\n=== CERTIFIED `lbc-isa` CODEGEN PREVIEW ({mode_tag}) ===\n");
     print!("{}", emit_lbc_isa_rust(&specs, best_codes, best_score));
 }

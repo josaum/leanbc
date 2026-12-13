@@ -359,6 +359,8 @@ pub struct BitAssignAblation {
     #[allow(dead_code)]
     pub sequential_codes: Vec<u8>,
     pub sequential_score: AssignmentScore,
+    pub constructive_codes: Vec<u8>,
+    pub constructive_score: AssignmentScore,
     pub sa_order1_codes: Vec<u8>,
     pub sa_order1_score: AssignmentScore,
     pub sa_walsh_codes: Vec<u8>,
@@ -404,49 +406,136 @@ fn initial_sequential_codes(specs: &[OpcodeSpec]) -> Vec<u8> {
     codes
 }
 
-/// Seeds SA initial codes cleanly by placing unpinned macro opcodes (`props & IS_MACRO != 0`)
-/// into the high half-byte (`0x80..=0xFF`, `bit 7 = 1`) and unpinned core opcodes in `0x00..=0x7F`,
-/// breaking the Order-K `all_ones` hyperplane plateau for `IS_MACRO` without touching the naive
-/// `Sequential (baseline)` ablation row.
-fn initial_sa_codes(specs: &[OpcodeSpec]) -> Vec<u8> {
-    const IS_MACRO_BIT: u8 = 1 << 3;
+/// Exact $O(N)$ constructive bit-partition for unpinned opcodes (`.lbc` v2) and
+/// bit-7 macro separation for pinned-core opcodes (`.lbc` v1).
+///
+/// Exploits the mutually exclusive 4-way semantic family partition:
+/// - Bit 7 (`0x80`): `IS_MACRO` -> `(op & 0x80) == 0x80`
+/// - Bits 6..5 (`0x60`): `00` Leaf/Const, `01` `HAS_BINDER`, `10` `IS_APP_FAMILY`, `11` `IS_STRUCTURAL_PROJ`
+/// - Bit 4 (`0x10`): `HAS_CONST_REF` -> `(op & 0x10) == 0x10`
+/// - Bit 3 (`0x08`): `ARITY_BIT1` (engaged automatically when every 5-bit bucket has `<= 8` opcodes,
+///   guaranteeing 6/8 pure 1-instruction Holland Schemas in $O(N)$ time; otherwise falls back to
+///   4-bit prefix with 16 slots/bucket for 5/8 pure schemas).
+pub fn constructive_bit_partition(specs: &[OpcodeSpec]) -> Vec<u8> {
+    const HAS_BINDER: u8 = 1 << 0;
+    const IS_APP_FAMILY: u8 = 1 << 1;
+    const HAS_CONST_REF: u8 = 1 << 2;
+    const IS_MACRO: u8 = 1 << 3;
+    const ARITY_BIT1: u8 = 1 << 5;
+    const IS_STRUCTURAL_PROJ: u8 = 1 << 7;
+
     assert!(
         specs.len() <= 256,
         "8-bit opcode space supports at most 256 opcodes; got {}",
         specs.len()
     );
+
+    let has_fixed = specs.iter().any(|s| s.fixed_code.is_some());
+    if has_fixed {
+        // Pinned-core `.lbc` v1: keep fixed codes intact, partition unpinned macros into `0x80..=0xFF`
+        // (and organize their lower prefix bits cleanly by family/const_ref when free).
+        let mut used = [false; 256];
+        let mut codes = vec![0u8; specs.len()];
+        for (i, s) in specs.iter().enumerate() {
+            if let Some(c) = s.fixed_code {
+                assert!(!used[c as usize], "conflicting fixed opcode 0x{c:02X}");
+                used[c as usize] = true;
+                codes[i] = c;
+            }
+        }
+        for (i, s) in specs.iter().enumerate() {
+            if s.fixed_code.is_none() {
+                let is_macro = (s.props & IS_MACRO) != 0;
+                let fam: u8 = if (s.props & IS_STRUCTURAL_PROJ) != 0 {
+                    3
+                } else if (s.props & IS_APP_FAMILY) != 0 {
+                    2
+                } else if (s.props & HAS_BINDER) != 0 {
+                    1
+                } else {
+                    0
+                };
+                let cref = u8::from((s.props & HAS_CONST_REF) != 0);
+                let base = if is_macro {
+                    0x80 | (fam << 5) | (cref << 4)
+                } else {
+                    (fam << 5) | (cref << 4)
+                };
+                let mut slot = base;
+                while used[slot as usize] {
+                    slot = if is_macro {
+                        0x80 | (slot.wrapping_add(1) & 0x7F)
+                    } else {
+                        slot.wrapping_add(1) & 0x7F
+                    };
+                    if slot == base {
+                        // Full half-space fallback: scan all 256 slots.
+                        while used[slot as usize] {
+                            slot = slot.wrapping_add(1);
+                        }
+                        break;
+                    }
+                }
+                used[slot as usize] = true;
+                codes[i] = slot;
+            }
+        }
+        return codes;
+    }
+
+    // Free-core `.lbc` v2: check whether 5-bit prefix (with Bit 3 = ARITY_BIT1, 8 slots/bucket)
+    // or 4-bit prefix (16 slots/bucket) fits every bucket without overflow.
+    let prefix_of = |props: u8, use_arity1: bool| -> u8 {
+        let m = u8::from((props & IS_MACRO) != 0);
+        let fam: u8 = if (props & IS_STRUCTURAL_PROJ) != 0 {
+            3
+        } else if (props & IS_APP_FAMILY) != 0 {
+            2
+        } else if (props & HAS_BINDER) != 0 {
+            1
+        } else {
+            0
+        };
+        let cref = u8::from((props & HAS_CONST_REF) != 0);
+        let a1 = if use_arity1 {
+            u8::from((props & ARITY_BIT1) != 0)
+        } else {
+            0
+        };
+        (m << 7) | (fam << 5) | (cref << 4) | (a1 << 3)
+    };
+
+    let mut counts5 = [0u16; 32];
+    let mut counts4 = [0u16; 16];
+    for s in specs {
+        let p5 = (prefix_of(s.props, true) >> 3) as usize;
+        let p4 = (prefix_of(s.props, false) >> 4) as usize;
+        counts5[p5] += 1;
+        counts4[p4] += 1;
+    }
+
+    let use_arity1 = counts5.iter().all(|&c| c <= 8);
+    let fits_4bit = counts4.iter().all(|&c| c <= 16);
+    if !fits_4bit {
+        return initial_sequential_codes(specs);
+    }
+
     let mut used = [false; 256];
     let mut codes = vec![0u8; specs.len()];
+    let mut next_in_bucket = [0u8; 32];
     for (i, s) in specs.iter().enumerate() {
-        if let Some(c) = s.fixed_code {
-            assert!(!used[c as usize], "conflicting fixed opcode 0x{c:02X}");
-            used[c as usize] = true;
-            codes[i] = c;
-        }
-    }
-    let mut next_lo = 0u8;
-    let mut next_hi = 0x80u8;
-    for (i, s) in specs.iter().enumerate() {
-        if s.fixed_code.is_none() {
-            let is_macro = (s.props & IS_MACRO_BIT) != 0;
-            let slot = if is_macro {
-                let mut cur = next_hi;
-                while used[cur as usize] {
-                    cur = cur.wrapping_add(1);
-                }
-                next_hi = cur.wrapping_add(1);
-                cur
-            } else {
-                let mut cur = next_lo;
-                while used[cur as usize] {
-                    cur = cur.wrapping_add(1);
-                }
-                next_lo = cur.wrapping_add(1);
-                cur
-            };
-            used[slot as usize] = true;
-            codes[i] = slot;
-        }
+        let base = prefix_of(s.props, use_arity1);
+        let bidx = if use_arity1 {
+            (base >> 3) as usize
+        } else {
+            (base >> 4) as usize
+        };
+        let off = next_in_bucket[bidx];
+        next_in_bucket[bidx] = off + 1;
+        let slot = base | off;
+        debug_assert!(!used[slot as usize]);
+        used[slot as usize] = true;
+        codes[i] = slot;
     }
     codes
 }
@@ -464,10 +553,10 @@ fn run_sa(
     let mut walsh_rng = seed ^ 0x5741_4C53_485F_4F32;
     let seq_init = initial_sequential_codes(specs);
     let seq_eval = evaluate_assignment(specs, &seq_init);
-    let hi_init = initial_sa_codes(specs);
-    let hi_eval = evaluate_assignment(specs, &hi_init);
-    let (mut codes, mut cur) = if hi_eval.energy < seq_eval.energy {
-        (hi_init, hi_eval)
+    let con_init = constructive_bit_partition(specs);
+    let con_eval = evaluate_assignment(specs, &con_init);
+    let (mut codes, mut cur) = if con_eval.energy < seq_eval.energy {
+        (con_init, con_eval)
     } else {
         (seq_init, seq_eval)
     };
@@ -627,12 +716,16 @@ fn run_sa(
     (best_codes, best_score, walsh_jumps, walsh_epistatic)
 }
 
-/// Runs an honest 3-way ablation (`Sequential` vs. `Order-1 SA` vs. `Order-2 Walsh SA`)
-/// across the full 8-bit opcode byte (`0..=255`) and certifies every output before returning.
+/// Runs an honest 4-way ablation (`Sequential` vs. `Constructive O(N)` vs. `Order-1 SA` vs.
+/// `Order-2 Walsh SA`) across the full 8-bit opcode byte (`0..=255`) and certifies every output.
 pub fn optimize_and_ablate_bit_assignment(specs: &[OpcodeSpec], iters: usize) -> BitAssignAblation {
     let seq_codes = initial_sequential_codes(specs);
     let seq_score = evaluate_assignment(specs, &seq_codes);
     certify_assignment(specs, &seq_codes, &seq_score);
+
+    let con_codes = constructive_bit_partition(specs);
+    let con_score = evaluate_assignment(specs, &con_codes);
+    certify_assignment(specs, &con_codes, &con_score);
 
     let (sa1_codes, sa1_score, _, _) = run_sa(specs, false, iters, 0xA11CE_0001);
     certify_assignment(specs, &sa1_codes, &sa1_score);
@@ -643,6 +736,8 @@ pub fn optimize_and_ablate_bit_assignment(specs: &[OpcodeSpec], iters: usize) ->
     BitAssignAblation {
         sequential_codes: seq_codes,
         sequential_score: seq_score,
+        constructive_codes: con_codes,
+        constructive_score: con_score,
         sa_order1_codes: sa1_codes,
         sa_order1_score: sa1_score,
         sa_walsh_codes: saw_codes,
