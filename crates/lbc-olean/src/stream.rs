@@ -239,8 +239,7 @@ impl<'a> DirectView<'a> {
 
     #[inline(always)]
     fn ptr_to_loc(&self, raw: u64) -> Result<ObjLoc, OleanError> {
-        for idx in 0..self.region_count {
-            let reg = self.regions[idx];
+        for (idx, reg) in self.regions[..self.region_count].iter().enumerate() {
             if let Some(off_u64) = raw.checked_sub(reg.base_addr) {
                 let off = off_u64 as usize;
                 if off >= 0x58 && off + 8 <= reg.data.len() {
