@@ -26,6 +26,13 @@ A standalone, clean-room Rust substitute for Lean 4's trusted proof kernel and r
   - Provides `AxiomTaint` (256-bit inline mask + sorted spill `Vec<u32>`), `DeclDigest`, `CorpusIndex` with transitive dependency-cone BFS (`extract_dependency_cone`), `PreApoptosisAnalyzer` (runs while proof bodies are still live in `ScratchArena`), and `export_skeleton` (reads exclusively from `PermArena`, emitting proof-free canonical signatures/definitions).
 - **C ABI & WebAssembly (`lbc-ffi`):** Exports `lbc_verify_bundle`, `lbc_session_new`, `lbc_session_verify_lbc`, `lbc_session_digest_count`, `lbc_session_get_digest` (exact 48-byte `LbcDeclDigestFfi` with explicit `_reserved: u32` aligning `taint_words` to offset 16; return codes `0` ok, `1` out-of-range, `2` `analyze` feature disabled, `-1` null pointer), and `lbc_session_free` ([leanbc.h](crates/lbc-ffi/include/leanbc.h)). The optional `analyze` feature is enabled by default. Each verification replaces the session’s digests. A failed call leaves the session with zero digests, even if a prefix passed. A standalone FFI build omits the kernel's `diagnostic-names` feature because the ABI returns status codes. The CLI keeps named errors. With Rust 1.100.1, the bare `wasm32-unknown-unknown` build measured 229,448 bytes using `--no-default-features` and the `wasm` profile. The workflow prints its size on every run.
 
+## Verified Arrow streams
+
+Use [leanbc-arrow](tools/leanbc-arrow/README.md) to verify a module and
+stream its entry declarations, proof sizes and transitive axiom flags as
+Zstandard-compressed Arrow IPC. The adapter builds separately from the
+verifier workspace and the WebAssembly kernel.
+
 ## Quickstart
 
 ```bash
