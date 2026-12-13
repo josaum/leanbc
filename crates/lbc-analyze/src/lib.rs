@@ -48,6 +48,18 @@ mod tests {
     }
 
     #[test]
+    fn custom_axiom_indices_skip_reserved_bits_and_span_words_and_spill() {
+        let mut taint = AxiomTaint::default();
+        for bit in [300, 256, 255, 192, 191, 128, 127, 64, 63, 4, 3, 2, 1, 0] {
+            taint.set_bit(bit);
+        }
+
+        let mut indices = vec![];
+        taint.custom_axiom_indices(&mut indices);
+        assert_eq!(indices, [0, 59, 60, 123, 124, 187, 188, 251, 252, 296]);
+    }
+
+    #[test]
     fn dependency_cone_bfs_on_four_decl_graph() {
         let mut b = Bundle::new();
         let prop = b.arena.mk_sort(b.arena.lvl_zero());
@@ -184,7 +196,10 @@ mod tests {
         let mut out = String::new();
         export_skeleton(&b.arena, &b.decls, &idx, &[p_id, d_id, thm_id], &mut out).unwrap();
         assert!(out.contains("theorem main_thm : aliasP"), "got:\n{out}");
-        assert!(out.contains("def aliasP : Sort(0) := MyProp"), "got:\n{out}");
+        assert!(
+            out.contains("def aliasP : Sort(0) := MyProp"),
+            "got:\n{out}"
+        );
         assert!(
             !out.contains("SECRET_PROOF_WITNESS"),
             "proof term leaked into skeleton:\n{out}"
@@ -239,9 +254,13 @@ mod tests {
 
         // Negative case: `fun {a : Prop} (h : a) => h` (implicit `a` unused in body, default `h` IS used!).
         let lam_used_inner = b.arena.mk_lam(n_h, b0, b0, BinderInfo::Default);
-        let used_proof = b.arena.mk_lam(n_imp, prop, lam_used_inner, BinderInfo::Implicit);
+        let used_proof = b
+            .arena
+            .mk_lam(n_imp, prop, lam_used_inner, BinderInfo::Implicit);
         let pi_used_inner = b.arena.mk_pi(n_h, b0, b0, BinderInfo::Default);
-        let pi_used = b.arena.mk_pi(n_imp, prop, pi_used_inner, BinderInfo::Implicit);
+        let pi_used = b
+            .arena
+            .mk_pi(n_imp, prop, pi_used_inner, BinderInfo::Implicit);
         let thm_used = ConstantInfo::Thm(TheoremVal {
             header: ConstantHeader {
                 id: ConstId(3),

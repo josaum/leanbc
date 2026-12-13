@@ -25,6 +25,7 @@ impl AxiomTaint {
 
     pub const STD_MASK: u64 = 0b0111; // propext | Classical.choice | Quot.sound
     pub const SORRY_MASK: u64 = 0b1000;
+    const CUSTOM_WORD0_MASK: u64 = u64::MAX << Self::FIRST_CUSTOM_AXIOM_BIT;
 
     #[inline(always)]
     pub fn set_bit(&mut self, bit: u32) {
@@ -87,22 +88,17 @@ impl AxiomTaint {
 
     #[inline(always)]
     pub fn uses_custom_axiom(&self) -> bool {
-        (self.words[0] & !0xFu64) != 0
+        (self.words[0] & Self::CUSTOM_WORD0_MASK) != 0
             || (self.words[1] | self.words[2] | self.words[3]) != 0
             || !self.spill.is_empty()
     }
 
     /// Collect all set custom-axiom indices (`bit - FIRST_CUSTOM_AXIOM_BIT`).
     pub fn custom_axiom_indices(&self, out: &mut Vec<usize>) {
-        let mut w0 = self.words[0] & !0xFu64;
-        while w0 != 0 {
-            let b = w0.trailing_zeros();
-            out.push((b - Self::FIRST_CUSTOM_AXIOM_BIT) as usize);
-            w0 &= w0 - 1;
-        }
-        for wi in 1..4 {
-            let mut w = self.words[wi];
-            let base = (wi as u32) * 64;
+        let mut words = self.words;
+        words[0] &= Self::CUSTOM_WORD0_MASK;
+        for (wi, mut w) in words.into_iter().enumerate() {
+            let base = wi as u32 * u64::BITS;
             while w != 0 {
                 let b = base + w.trailing_zeros();
                 out.push((b - Self::FIRST_CUSTOM_AXIOM_BIT) as usize);
