@@ -10,3 +10,4 @@ lbc-isa = { path = "../lbc-isa" }
 lbc-vm = { path = "../lbc-vm" }
 lbc-kernel = { path = "../lbc-kernel" }
 lbc-olean = { path = "../lbc-olean" }
+lbc-pack = { path = "../lbc-pack" }

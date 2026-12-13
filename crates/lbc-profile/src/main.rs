@@ -14,6 +14,12 @@ use isa::{ExprId, ExprTag, OleanBridge, ProfileArena};
 use kernel_pareto::{DeclCoverageRecord, KernelHook, format_hook_set, solve_kernel_pareto};
 use lbc_kernel::{KernelError, VerifyOptions};
 use lbc_olean::{OleanStreamSession, default_lean_search_paths};
+use lbc_pack::{
+    CORE_TAG_COUNT, CarrierKind, ChainOptions, CompiledGrammarRule, DagCodecSpec, ExtensionPack,
+    PackedCarrier, PatNode as PackPatNode, RawExprNode, decode_extension_pack, decode_lbc2_dag,
+    decode_lbc3_chained, emit_specialized_tiny_encoder_rs, encode_extension_pack, encode_lbc2_dag,
+    encode_lbc3_chained, verify_dag_lossless_roundtrip,
+};
 use lbc_vm::VmError;
 use mdl_miner::{mine_and_certify_mdl_macros, op_props};
 use rewrite_miner::mine_and_certify_rewrites;
@@ -589,6 +595,14 @@ fn run_layer_c_report(
     print!("{}", emit_lbc_isa_rust(&specs, best_codes, best_score));
 }
 
+struct PackEmitPaths {
+    pack_out: Option<PathBuf>,
+    lbc3_out: Option<PathBuf>,
+    tiny_rs_out: Option<PathBuf>,
+    corpus_label: String,
+}
+
+#[allow(clippy::too_many_arguments)]
 fn run_extension_pack_report(
     mut session: OleanStreamSession,
     mut arena: ProfileArena,
@@ -598,7 +612,8 @@ fn run_extension_pack_report(
     max_rewrites: usize,
     sa_iters: usize,
     free_core: bool,
-) {
+    emit_paths: &PackEmitPaths,
+) -> Result<(), String> {
     // LAYER 1: Arbitrary Syntactic Functors via Generic Bottom-Up DAG Re-Pair (ZERO hardcoded shapes!)
     let t1 = Instant::now();
     let repair = mine_and_certify_dag_repair(&mut arena, roots, max_rules);
@@ -655,13 +670,13 @@ fn run_extension_pack_report(
         });
     }
     let abl = optimize_and_ablate_bit_assignment(&specs, sa_iters);
-    let best_sc = [
-        &abl.constructive_score,
-        &abl.sa_order1_score,
-        &abl.sa_walsh_score,
+    let (best_codes, best_sc) = [
+        (&abl.constructive_codes, &abl.constructive_score),
+        (&abl.sa_order1_codes, &abl.sa_order1_score),
+        (&abl.sa_walsh_codes, &abl.sa_walsh_score),
     ]
     .into_iter()
-    .min_by(|a, b| a.energy.total_cmp(&b.energy))
+    .min_by(|a, b| a.1.energy.total_cmp(&b.1.energy))
     .unwrap();
     println!(
         "Layer C on DAG Re-Pair ({} opcodes, free_core={free_core}): Sequential E={:.1} ({}/8 pure) -> Optimized E={:.1} ({}/8 pure, FP={}, DispatchOps={})\n",
@@ -756,6 +771,318 @@ fn run_extension_pack_report(
             shown += 1;
         }
     }
+
+    // =========================================================================
+    // PACK LAYER 4: 7-STAGE MULTI-CHAINED TINY-ENCODER ABLATION (`.lbc2` + `.lbc3` + `.lbcp`)
+    // Cayley -> Holland -> Hamilton -> Napier (Mirabilis Abbreviatio) -> Dirac -> Maxwell -> Shannon
+    // =========================================================================
+    let mut core_opcodes = [0u8; CORE_TAG_COUNT];
+    core_opcodes.copy_from_slice(&best_codes[..CORE_TAG_COUNT]);
+    let mut holland_schemas = [(0u8, 0u8); 8];
+    for p in 0..8 {
+        holland_schemas[p] = (
+            best_sc.decoders[p].schema_mask,
+            best_sc.decoders[p].schema_tmpl & best_sc.decoders[p].schema_mask,
+        );
+    }
+    let mut compiled_rules = Vec::with_capacity(repair.rules.len());
+    let mut rule_names = Vec::with_capacity(repair.rules.len());
+    for (idx, r) in repair.rules.iter().enumerate() {
+        let pnodes: Vec<PackPatNode> = r
+            .rule
+            .nodes
+            .iter()
+            .map(|&n| match n {
+                grammar_miner::PatNode::Hole(h) => PackPatNode::Hole(h),
+                grammar_miner::PatNode::Core {
+                    tag,
+                    child_len,
+                    payload_a,
+                    payload_b,
+                    payload_c,
+                } => PackPatNode::Core {
+                    tag,
+                    child_len,
+                    payload_a,
+                    payload_b,
+                    payload_c,
+                },
+            })
+            .collect();
+        compiled_rules.push(CompiledGrammarRule {
+            opcode: best_codes[CORE_TAG_COUNT + idx],
+            hole_count: r.rule.hole_count,
+            nodes: pnodes,
+        });
+        rule_names.push(r.display_name.clone());
+    }
+    let dag_spec = DagCodecSpec {
+        core_opcodes,
+        rules: compiled_rules,
+        holland_schemas,
+    };
+
+    let raw_nodes: Vec<RawExprNode> = arena
+        .nodes
+        .iter()
+        .map(|n| RawExprNode {
+            tag: n.tag,
+            flags: n.flags,
+            loose_bvar_range: n.loose_bvar_range,
+            a: n.a,
+            b: n.b,
+            c: n.c,
+        })
+        .collect();
+    let raw_roots: Vec<u32> = roots.iter().map(|r| r.0).collect();
+
+    let raw16_bytes = raw_nodes.len() * 16;
+    let baseline_v1_bytes = repair.baseline_wire_bytes as usize;
+
+    let t_lbc2 = Instant::now();
+    let (lbc2_bytes, _lbc2_st) = encode_lbc2_dag(&raw_nodes, &raw_roots, &dag_spec);
+    let lbc2_enc_ms = t_lbc2.elapsed().as_secs_f64() * 1000.0;
+    let t_lbc2_d = Instant::now();
+    let lbc2_dec = decode_lbc2_dag(&lbc2_bytes).map_err(|e| format!("lbc2 decode: {e}"))?;
+    let lbc2_dec_ms = t_lbc2_d.elapsed().as_secs_f64() * 1000.0;
+    let lbc2_ok =
+        verify_dag_lossless_roundtrip(&raw_nodes, &raw_roots, &lbc2_dec.nodes, &lbc2_dec.roots);
+    assert!(lbc2_ok, "lbc2 lossless roundtrip verification FAILED");
+
+    // Honest 5-step incremental ablation of the 7-stage multi-chain!
+    let stages: [(&str, ChainOptions); 5] = [
+        (
+            "LBC3-A: Napier + Shannon rANS only",
+            ChainOptions {
+                enable_cayley_grammar: false,
+                enable_hamilton_dfs: false,
+                enable_dirac_mtf: false,
+                enable_maxwell_split: false,
+            },
+        ),
+        (
+            "LBC3-B: + Cayley DAG Re-Pair + Holland",
+            ChainOptions {
+                enable_cayley_grammar: true,
+                enable_hamilton_dfs: false,
+                enable_dirac_mtf: false,
+                enable_maxwell_split: false,
+            },
+        ),
+        (
+            "LBC3-C: + Hamilton DFS Locality",
+            ChainOptions {
+                enable_cayley_grammar: true,
+                enable_hamilton_dfs: true,
+                enable_dirac_mtf: false,
+                enable_maxwell_split: false,
+            },
+        ),
+        (
+            "LBC3-D: + Dirac 128-MTF + Bra-Ket",
+            ChainOptions {
+                enable_cayley_grammar: true,
+                enable_hamilton_dfs: true,
+                enable_dirac_mtf: true,
+                enable_maxwell_split: false,
+            },
+        ),
+        (
+            "LBC3-FULL: + Maxwell Split (ALL 7)",
+            ChainOptions::default(),
+        ),
+    ];
+
+    println!(
+        "\n=== PACK LAYER 4: 7-Stage Multi-Chained Tiny-Encoder Ablation ({} nodes, {} roots) ===",
+        raw_nodes.len(),
+        raw_roots.len()
+    );
+    println!(
+        "{:<40} | {:>10} | {:>7} | {:>7} | {:>7} | {:>7} | Roundtrip",
+        "Encoder Stage", "Bytes", "B/node", "vs 16B", "Enc ms", "Dec ms"
+    );
+    println!(
+        "{:<40} | {:>10} | {:>7.2} | {:>6.2}x | {:>7} | {:>7} | reference",
+        "Raw 16-byte ExprNode array",
+        raw16_bytes,
+        16.0,
+        1.00,
+        "-",
+        "-"
+    );
+    println!(
+        "{:<40} | {:>10} | {:>7.2} | {:>6.2}x | {:>7} | {:>7} | reference",
+        "Baseline .lbc v1 wire",
+        baseline_v1_bytes,
+        baseline_v1_bytes as f64 / (raw_nodes.len().max(1) as f64),
+        raw16_bytes as f64 / (baseline_v1_bytes.max(1) as f64),
+        "-",
+        "-"
+    );
+    println!(
+        "{:<40} | {:>10} | {:>7.2} | {:>6.2}x | {:>7.1} | {:>7.1} | {}",
+        "LBC2: Cayley + Holland + Delta-LEB128",
+        lbc2_bytes.len(),
+        lbc2_bytes.len() as f64 / (raw_nodes.len().max(1) as f64),
+        raw16_bytes as f64 / (lbc2_bytes.len().max(1) as f64),
+        lbc2_enc_ms,
+        lbc2_dec_ms,
+        if lbc2_ok { "100% EXACT" } else { "FAIL" }
+    );
+
+    let mut full_lbc3_bytes = Vec::new();
+    let mut full_lbc3_stats = lbc_pack::Lbc3EncodeStats::default();
+    let mut full_dec_ms = 0.0f64;
+
+    for (idx, (label, copts)) in stages.iter().enumerate() {
+        let te = Instant::now();
+        let (ebytes, estats) = encode_lbc3_chained(&raw_nodes, &raw_roots, &dag_spec, *copts);
+        let ems = te.elapsed().as_secs_f64() * 1000.0;
+        let td = Instant::now();
+        let dec = decode_lbc3_chained(&ebytes).map_err(|e| format!("lbc3 decode: {e}"))?;
+        let dms = td.elapsed().as_secs_f64() * 1000.0;
+        let ok = verify_dag_lossless_roundtrip(&raw_nodes, &raw_roots, &dec.nodes, &dec.roots);
+        assert!(ok, "lbc3 stage `{label}` lossless roundtrip FAILED");
+        println!(
+            "{:<40} | {:>10} | {:>7.2} | {:>6.2}x | {:>7.1} | {:>7.1} | {}",
+            label,
+            ebytes.len(),
+            ebytes.len() as f64 / (raw_nodes.len().max(1) as f64),
+            raw16_bytes as f64 / (ebytes.len().max(1) as f64),
+            ems,
+            dms,
+            if ok { "100% EXACT" } else { "FAIL" }
+        );
+        if idx + 1 == stages.len() {
+            full_lbc3_bytes = ebytes;
+            full_lbc3_stats = estats;
+            full_dec_ms = dms;
+        }
+    }
+
+    let shannon_lb = full_lbc3_stats.total_shannon_lower_bound_bytes();
+    let rans_actual = full_lbc3_stats.total_rans_encoded_bytes();
+    let p_d1 = 100.0 * (full_lbc3_stats.primary_delta1_hits as f64)
+        / (full_lbc3_stats.primary_total_refs.max(1) as f64);
+    let p_mtf = 100.0 * (full_lbc3_stats.primary_mtf_hits as f64)
+        / (full_lbc3_stats.primary_total_refs.max(1) as f64);
+    let s_d1 = 100.0 * (full_lbc3_stats.secondary_delta1_hits as f64)
+        / (full_lbc3_stats.secondary_total_refs.max(1) as f64);
+    let s_mtf = 100.0 * (full_lbc3_stats.secondary_mtf_hits as f64)
+        / (full_lbc3_stats.secondary_total_refs.max(1) as f64);
+    let c_mtf = 100.0 * (full_lbc3_stats.const_mtf_hits as f64)
+        / (full_lbc3_stats.const_total_refs.max(1) as f64);
+    let dec_mb_s = (raw16_bytes as f64 / 1_048_576.0) / (full_dec_ms.max(0.001) / 1000.0);
+
+    println!(
+        "\n[LBC3-FULL SHANNON & MAXWELL TELEMETRY] decode={:.1} MB/s (equiv 16B nodes) | live_slots={}/{} (Cayley absorbed {} nodes)",
+        dec_mb_s,
+        full_lbc3_stats.reachable_live_slots,
+        full_lbc3_stats.orig_nodes,
+        full_lbc3_stats.nodes_absorbed_by_cayley
+    );
+    println!(
+        "  rANS channels total = {} B vs exact Shannon bound = {:.1} B (ratio = {:.4}x) | Napier raw mantissa = {} B | header = {} B",
+        rans_actual,
+        shannon_lb,
+        (rans_actual as f64) / shannon_lb.max(1.0),
+        full_lbc3_stats.mantissa_bytes,
+        full_lbc3_stats.header_bytes,
+    );
+    println!(
+        "  Dirac/Hamilton hit rates: Primary(delta1={:.1}%, MTF={:.1}%) | Secondary(delta1={:.1}%, MTF={:.1}%) | ConstId(MTF={:.1}%)",
+        p_d1, p_mtf, s_d1, s_mtf, c_mtf
+    );
+    println!(
+        "  Channel bytes: op={} B | ref_pri={} B | ref_sec={} B | const={} B | aux={} B | binfo={} B | root={} B | mantissa={} B",
+        full_lbc3_stats.ch_op.encoded_bytes,
+        full_lbc3_stats.ch_ref_primary.encoded_bytes,
+        full_lbc3_stats.ch_ref_secondary.encoded_bytes,
+        full_lbc3_stats.ch_const.encoded_bytes,
+        full_lbc3_stats.ch_aux.encoded_bytes,
+        full_lbc3_stats.ch_binfo.encoded_bytes,
+        full_lbc3_stats.ch_root_exp.encoded_bytes,
+        full_lbc3_stats.mantissa_bytes,
+    );
+
+    // Pack all 3 layers into a portable `.lbcp` binary Extension Pack and verify lossless round-trip!
+    let mut packed_carriers = Vec::new();
+    for item in &lift.lifted {
+        let entry = match item.carrier {
+            AlgebraicCarrier::PeanoU64 { .. } => Some((CarrierKind::PeanoU64, 0u16, 0u64)),
+            AlgebraicCarrier::UnboxedWrapper {
+                carrier_field_idx,
+                erased_prop_mask,
+                ..
+            } => Some((
+                CarrierKind::UnboxedWrapper,
+                carrier_field_idx,
+                erased_prop_mask,
+            )),
+            AlgebraicCarrier::NewtypeTransparent { .. } => {
+                Some((CarrierKind::NewtypeTransparent, 0, 0))
+            }
+            AlgebraicCarrier::EnumTagU8 { arity } => Some((CarrierKind::EnumTagU8, arity, 0)),
+            AlgebraicCarrier::UnitZeroSized { total_fields, .. } => {
+                Some((CarrierKind::UnitZeroSized, total_fields, 0))
+            }
+            AlgebraicCarrier::EmptyUninhabited => Some((CarrierKind::EmptyUninhabited, 0, 0)),
+            _ => None,
+        };
+        if let Some((kind, aux, erased_prop_mask)) = entry {
+            packed_carriers.push(PackedCarrier {
+                const_id: item.id,
+                kind,
+                aux,
+                erased_prop_mask,
+                transitive_root: item.transitive_root,
+            });
+        }
+    }
+    let ext_pack = ExtensionPack {
+        dag_spec: dag_spec.clone(),
+        rewrites: rw.table.rules().to_vec(),
+        carriers: packed_carriers.clone(),
+    };
+    let lbcp_bytes = encode_extension_pack(&ext_pack);
+    let lbcp_dec = decode_extension_pack(&lbcp_bytes).map_err(|e| format!("lbcp decode: {e}"))?;
+    assert_eq!(ext_pack, lbcp_dec, ".lbcp ExtensionPack roundtrip FAILED");
+    println!(
+        "  [.lbcp Extension Pack] {} B ({} grammar rules + {} TCB-certified rewrites + {} lifted carriers; FNV-1a 64 verified 100% EXACT)",
+        lbcp_bytes.len(),
+        ext_pack.dag_spec.rules.len(),
+        ext_pack.rewrites.len(),
+        ext_pack.carriers.len(),
+    );
+
+    if let Some(p) = &emit_paths.pack_out {
+        std::fs::write(p, &lbcp_bytes).map_err(|e| format!("write {}: {e}", p.display()))?;
+        println!("  Wrote .lbcp pack -> {} ({} B)", p.display(), lbcp_bytes.len());
+    }
+    if let Some(p) = &emit_paths.lbc3_out {
+        std::fs::write(p, &full_lbc3_bytes).map_err(|e| format!("write {}: {e}", p.display()))?;
+        println!(
+            "  Wrote .lbc3 stream -> {} ({} B)",
+            p.display(),
+            full_lbc3_bytes.len()
+        );
+    }
+    if let Some(p) = &emit_paths.tiny_rs_out {
+        let code = emit_specialized_tiny_encoder_rs(
+            &emit_paths.corpus_label,
+            &dag_spec,
+            &rule_names,
+            &packed_carriers,
+        );
+        std::fs::write(p, &code).map_err(|e| format!("write {}: {e}", p.display()))?;
+        println!(
+            "  Wrote specialized #![no_std] Rust tiny-encoder spec -> {} ({} B)",
+            p.display(),
+            code.len()
+        );
+    }
+    Ok(())
 }
 
 fn measure_wasm_footprint_note() {
@@ -802,6 +1129,9 @@ fn run_cli() -> Result<(), String> {
     let mut free_core = false;
     let mut compare_v2 = false;
     let mut pack_mode = false;
+    let mut pack_out: Option<PathBuf> = None;
+    let mut lbc3_out: Option<PathBuf> = None;
+    let mut tiny_rs_out: Option<PathBuf> = None;
 
     let mut i = 0usize;
     while i < args.len() {
@@ -814,6 +1144,27 @@ fn run_cli() -> Result<(), String> {
             "--free-core" => free_core = true,
             "--compare-v2" => compare_v2 = true,
             "--pack" => pack_mode = true,
+            "--emit-pack" => {
+                i += 1;
+                pack_out = Some(PathBuf::from(
+                    args.get(i).ok_or("missing <file.lbcp> after --emit-pack")?,
+                ));
+                pack_mode = true;
+            }
+            "--emit-lbc3" => {
+                i += 1;
+                lbc3_out = Some(PathBuf::from(
+                    args.get(i).ok_or("missing <file.lbc3> after --emit-lbc3")?,
+                ));
+                pack_mode = true;
+            }
+            "--emit-tiny-encoder" => {
+                i += 1;
+                tiny_rs_out = Some(PathBuf::from(
+                    args.get(i).ok_or("missing <out.rs> after --emit-tiny-encoder")?,
+                ));
+                pack_mode = true;
+            }
             "--no-verify" => verify = false,
             "--max-macros" => {
                 i += 1;
@@ -889,7 +1240,23 @@ fn run_cli() -> Result<(), String> {
     println!();
 
     if pack_mode {
-        run_extension_pack_report(
+        let corpus_label = oleans
+            .iter()
+            .map(|p| {
+                p.file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("corpus")
+                    .to_string()
+            })
+            .collect::<Vec<_>>()
+            .join("+");
+        let emit_paths = PackEmitPaths {
+            pack_out,
+            lbc3_out,
+            tiny_rs_out,
+            corpus_label,
+        };
+        return run_extension_pack_report(
             prof.session,
             prof.arena,
             &prof.roots,
@@ -898,8 +1265,8 @@ fn run_cli() -> Result<(), String> {
             max_rewrites,
             sa_iters,
             free_core,
+            &emit_paths,
         );
-        return Ok(());
     }
 
     let hooks = default_hooks();

@@ -8,6 +8,7 @@ members = [
     "crates/lbc-olean",
     "crates/lbc-ffi",
     "crates/lbc-cli",
+    "crates/lbc-pack",
     "crates/lbc-profile",
 ]
 

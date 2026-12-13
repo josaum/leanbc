@@ -48,10 +48,11 @@ pub enum AlgebraicCarrier {
 
 #[derive(Clone, Debug)]
 pub struct LiftedInductive {
-    #[allow(dead_code)]
     pub id: ConstId,
     pub name: String,
     pub carrier: AlgebraicCarrier,
+    /// Transitive root inductive `ConstId` (e.g. `Nat` for `Int64 -> UInt64 -> BitVec -> Fin -> Nat`).
+    pub transitive_root: ConstId,
     /// Transitive hardware target resolved by chasing `UnboxedWrapper`/`NewtypeTransparent` chains
     /// (e.g., `UInt64 -> BitVec -> Fin -> Nat => PeanoU64`).
     pub transitive_target: &'static str,
@@ -321,6 +322,7 @@ pub fn discover_structural_liftings(
             .unwrap_or_else(|| format!("#{}", cid.0));
         let mut chain = vec![name.clone()];
         let mut cur_carrier = carrier;
+        let mut cur_root = cid;
         let mut hops = 0usize;
         while hops < 8 {
             let next_opt = match cur_carrier {
@@ -339,6 +341,7 @@ pub fn discover_structural_liftings(
                 break;
             }
             chain.push(next_name);
+            cur_root = next_id;
             let Some(&next_c) = by_id.get(&next_id) else {
                 break;
             };
@@ -364,6 +367,7 @@ pub fn discover_structural_liftings(
             id: cid,
             name,
             carrier,
+            transitive_root: cur_root,
             transitive_target,
             chain,
         });
