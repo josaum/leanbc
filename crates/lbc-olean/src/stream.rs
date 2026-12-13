@@ -1867,64 +1867,76 @@ mod tests {
 
     #[test]
     fn private_opaque_upgrades_public_axiom_stub_without_taint() {
-        let paths = default_lean_search_paths();
-        let Some(defs) = paths
-            .iter()
-            .map(|p| p.join("Init/Data/String/Defs.olean"))
-            .find(|p| p.exists())
-        else {
-            return;
-        };
-        let mut sess = OleanStreamSession::new(VerifyOptions::default());
-        sess.verify_enabled = false;
-        sess.analyze_enabled = false;
-        sess.digest_enabled = true;
-        sess.stream_module_graph(&defs, &paths)
-            .expect("stream Init/Data/String/Defs");
+        let handle = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let paths = default_lean_search_paths();
+                let Some(defs) = paths
+                    .iter()
+                    .map(|p| p.join("Init/Data/String/Defs.olean"))
+                    .find(|p| p.exists())
+                else {
+                    return;
+                };
+                let mut sess = OleanStreamSession::new(VerifyOptions::default());
+                sess.verify_enabled = false;
+                sess.analyze_enabled = false;
+                sess.digest_enabled = true;
+                sess.stream_module_graph(&defs, &paths)
+                    .expect("stream Init/Data/String/Defs");
 
-        let cid = sess
-            .const_id_by_name("String.Internal.append")
-            .expect("String.Internal.append must exist in Init.Data.String.Defs");
-        assert!(
-            matches!(sess.decls[cid.0 as usize], ConstantInfo::Opaque(_)),
-            "expected .olean.private to upgrade public Axiom stub to Opaque, got {:?}",
-            sess.decls[cid.0 as usize]
-        );
-        let d = sess
-            .corpus
-            .get(cid)
-            .expect("digest missing for String.Internal.append");
-        assert!(
-            !d.taint.uses_custom_axiom(),
-            "String.Internal.append must not be tainted as a custom axiom"
-        );
+                let cid = sess
+                    .const_id_by_name("String.Internal.append")
+                    .expect("String.Internal.append must exist in Init.Data.String.Defs");
+                assert!(
+                    matches!(sess.decls[cid.0 as usize], ConstantInfo::Opaque(_)),
+                    "expected .olean.private to upgrade public Axiom stub to Opaque, got {:?}",
+                    sess.decls[cid.0 as usize]
+                );
+                let d = sess
+                    .corpus
+                    .get(cid)
+                    .expect("digest missing for String.Internal.append");
+                assert!(
+                    !d.taint.uses_custom_axiom(),
+                    "String.Internal.append must not be tainted as a custom axiom"
+                );
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 
     #[test]
     fn incremental_corpus_session_skips_already_verified_spine() {
-        let paths = default_lean_search_paths();
-        let Some(prelude) = paths
-            .iter()
-            .map(|p| p.join("Init/Prelude.olean"))
-            .find(|p| p.exists())
-        else {
-            return;
-        };
-        let mut sess = OleanStreamSession::new(VerifyOptions::default());
-        sess.digest_enabled = true;
-        let s1 = sess
-            .stream_module_graph_incremental(&prelude, &paths)
-            .expect("first incremental stream");
-        assert!(s1.modules_streamed >= 1 && s1.decls_verified > 100);
-        let first_consts = sess.last_module_consts.len();
+        let handle = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn(|| {
+                let paths = default_lean_search_paths();
+                let Some(prelude) = paths
+                    .iter()
+                    .map(|p| p.join("Init/Prelude.olean"))
+                    .find(|p| p.exists())
+                else {
+                    return;
+                };
+                let mut sess = OleanStreamSession::new(VerifyOptions::default());
+                sess.digest_enabled = true;
+                let s1 = sess
+                    .stream_module_graph_incremental(&prelude, &paths)
+                    .expect("first incremental stream");
+                assert!(s1.modules_streamed >= 1 && s1.decls_verified > 100);
+                let first_consts = sess.last_module_consts.len();
 
-        // Second call on the same entry must skip 100% of already-verified modules in O(1).
-        let s2 = sess
-            .stream_module_graph_incremental(&prelude, &paths)
-            .expect("second incremental stream");
-        assert_eq!(s2.modules_streamed, s1.modules_streamed);
-        assert_eq!(s2.decls_verified, s1.decls_verified);
-        assert_eq!(sess.last_module_consts.len(), first_consts);
+                // Second call on the same entry must skip 100% of already-verified modules in O(1).
+                let s2 = sess
+                    .stream_module_graph_incremental(&prelude, &paths)
+                    .expect("second incremental stream");
+                assert_eq!(s2.modules_streamed, s1.modules_streamed);
+                assert_eq!(s2.decls_verified, s1.decls_verified);
+                assert_eq!(sess.last_module_consts.len(), first_consts);
+            })
+            .unwrap();
+        handle.join().unwrap();
     }
 
     #[test]
