@@ -149,7 +149,13 @@ def lejepa_bytecode_loss(
             mask = strata_ids == s
             if int(mask.sum().item()) >= 32:
                 w = mask.float().mean()
-                reg_terms.append(w * sum(sigreg(z[mask]) for z in view_latents) / len(view_latents))
+                # Center stratum residuals `z_s - mu_s` to keep each DeclKind isotropic
+                # while preserving inter-stratum centroid separation.
+                reg_terms.append(
+                    w
+                    * sum(sigreg(z[mask] - z[mask].mean(dim=0, keepdim=True)) for z in view_latents)
+                    / len(view_latents)
+                )
         reg_loss = (
             sum(reg_terms)
             if reg_terms

@@ -1306,6 +1306,102 @@ fn measure_wasm_footprint_note() {
     }
 }
 
+fn print_dag_lejepa_ablation(abl: &jepa_dag::DagLejepaAblation, dag_epochs: usize) {
+    println!(
+        "\n=== STRUCTURAL POST-ORDER DAG LeJEPA + STRATIFIED SIGReg (paired={} [tr={}, te={}], H={}, d={}, epochs={}) ===",
+        abl.total_paired_decls,
+        abl.train_decls,
+        abl.test_decls,
+        abl.hidden_dim,
+        abl.latent_dim,
+        dag_epochs,
+    );
+    println!(
+        "[STRUCTURAL ORDER CHECK] ||f(App(f,x)) - f(App(x,f))||_2 = {:.4} (bag-of-opcodes = 0.0000)",
+        abl.non_commutativity_delta
+    );
+    println!(
+        "{:<24} | {:>7} | {:>6} | {:>6} | {:>5} | {:>6} | {:>5} | {:>5} | {:>5} | {:>5} | {:>5} | {:>5} | {:>5}",
+        "Regime",
+        "TestMSE",
+        "GlobEP",
+        "StrtEP",
+        "EffRk",
+        "KindSp",
+        "R@1%",
+        "R@10%",
+        "MRR",
+        "SynAU",
+        "NatAU",
+        "PrbR2",
+        "Time"
+    );
+    for r in &abl.runs {
+        println!(
+            "{:<24} | {:>7.4} | {:>6.4} | {:>6.4} | {:>5.2} | {:>6.3} | {:>5.1} | {:>5.1} | {:>5.3} | {:>5.3} | {:>5.3} | {:>5.3} | {:>4.0}m",
+            r.label,
+            r.test_pred_mse,
+            r.sigreg_global,
+            r.sigreg_stratified,
+            r.effective_rank,
+            r.inter_stratum_sep,
+            r.recall_at_1,
+            r.recall_at_10,
+            r.mrr,
+            r.anomaly_auroc,
+            r.unused_hyp_auroc,
+            r.complexity_probe_r2,
+            r.train_ms,
+        );
+    }
+
+    if let Some(first) = abl.runs.first()
+        && first.premise_eval.num_eval_theorems > 0
+    {
+        let pe0 = &first.premise_eval;
+        println!(
+            "\n=== PROOF-FREE PREMISE SELECTION (z_type -> prior proof_deps; eval_thms={}, cand_lib={}, random R@10={:.2}% / R@50={:.2}%) ===",
+            pe0.num_eval_theorems, pe0.num_candidates, pe0.random_r10, pe0.random_r50
+        );
+        println!(
+            "{:<24} | {:>8} | {:>8} | {:>7} | {:>9} | {:>9} | {:>8}",
+            "Regime", "Cos R@10", "Cos R@50", "Cos MRR", "BilinR@10", "BilinR@50", "BilinMRR"
+        );
+        for r in &abl.runs {
+            let p = &r.premise_eval;
+            println!(
+                "{:<24} | {:>7.2}% | {:>7.2}% | {:>7.3} | {:>8.2}% | {:>8.2}% | {:>8.3}",
+                r.label,
+                p.cos_r10,
+                p.cos_r50,
+                p.cos_mrr,
+                p.bilin_r10,
+                p.bilin_r50,
+                p.bilin_mrr,
+            );
+        }
+    }
+
+    if let Some(best) = abl.runs.last() {
+        println!(
+            "\n[{}] Complexity Probe (frozen z_type -> log(raw_proof_nodes)): R2={:.3}, MAE={:.3} | Natural UNUSED_HYP AUROC={:.3} (n_unused={}, n_normal={})",
+            best.label,
+            best.complexity_probe_r2,
+            best.complexity_probe_mae,
+            best.unused_hyp_auroc,
+            best.unused_hyp_n_pos,
+            best.unused_hyp_n_neg,
+        );
+        if !best.dedup_examples.is_empty() {
+            println!("[Cross-Decl PermArena Structural Nearest Neighbors (cos sim)]:");
+            for (a, b, sim) in &best.dedup_examples {
+                println!("  cos={sim:.4}  {a}  <->  {b}");
+            }
+        }
+    }
+    println!();
+}
+
 fn usage() {
     eprintln!(
         "lbc-profile - 3-Layer Certified MDL Byte-Encoding & Data-Driven Extension Pack Optimizer for leanbc\n\
@@ -1491,31 +1587,7 @@ fn run_cli() -> Result<(), String> {
             ds.decls.len(),
             ds.nodes.len(),
         );
-        println!(
-            "\n=== STRUCTURAL POST-ORDER DAG LeJEPA + STRATIFIED SIGReg (paired={} [tr={}, te={}], H={}, d={}, epochs={}) ===",
-            abl.total_paired_decls,
-            abl.train_decls,
-            abl.test_decls,
-            abl.hidden_dim,
-            abl.latent_dim,
-            dag_epochs,
-        );
-        println!(
-            "[STRUCTURAL ORDER CHECK] ||f(App(f,x)) - f(App(x,f))||_2 = {:.4} (bag-of-opcodes = 0.0000)",
-            abl.non_commutativity_delta
-        );
-        println!(
-            "{:<28} | {:>7} | {:>7} | {:>7} | {:>6} | {:>6} | {:>5} | {:>6} | {:>5} | {:>6} | {:>6} | {:>6}",
-            "Regime", "TestMSE", "GlobEP", "StrtEP", "EffRk", "KindSp", "R@1%", "R@10%", "MRR", "AnomAU", "PrbR2", "TimeMs"
-        );
-        for r in &abl.runs {
-            println!(
-                "{:<28} | {:>7.4} | {:>7.4} | {:>7.4} | {:>6.2} | {:>6.3} | {:>5.1} | {:>6.1} | {:>5.3} | {:>6.3} | {:>6.3} | {:>6.0}",
-                r.label, r.test_pred_mse, r.sigreg_global, r.sigreg_stratified, r.effective_rank,
-                r.inter_stratum_sep, r.recall_at_1, r.recall_at_10, r.mrr, r.anomaly_auroc,
-                r.complexity_probe_r2, r.train_ms,
-            );
-        }
+        print_dag_lejepa_ablation(&abl, dag_epochs);
         return Ok(());
     }
 
@@ -1580,7 +1652,7 @@ fn run_cli() -> Result<(), String> {
             );
         }
         if jepa_dag_mode {
-            let dag_epochs = lejepa_epochs.min(24).max(6);
+            let dag_epochs = lejepa_epochs.clamp(6, 24);
             let abl = run_dag_lejepa_ablation(
                 ds,
                 jepa_hidden,
@@ -1588,66 +1660,7 @@ fn run_cli() -> Result<(), String> {
                 dag_epochs,
                 jepa_samples,
             )?;
-            println!(
-                "\n=== STRUCTURAL POST-ORDER DAG LeJEPA + STRATIFIED SIGReg (paired={} [tr={}, te={}], H={}, d={}, epochs={}) ===",
-                abl.total_paired_decls,
-                abl.train_decls,
-                abl.test_decls,
-                abl.hidden_dim,
-                abl.latent_dim,
-                dag_epochs,
-            );
-            println!(
-                "[STRUCTURAL ORDER CHECK] ||f(App(f,x)) - f(App(x,f))||_2 = {:.4} (bag-of-opcodes = 0.0000)",
-                abl.non_commutativity_delta
-            );
-            println!(
-                "{:<28} | {:>7} | {:>7} | {:>7} | {:>6} | {:>6} | {:>5} | {:>6} | {:>5} | {:>6} | {:>6} | {:>6}",
-                "Regime",
-                "TestMSE",
-                "GlobEP",
-                "StrtEP",
-                "EffRk",
-                "KindSp",
-                "R@1%",
-                "R@10%",
-                "MRR",
-                "AnomAU",
-                "PrbR2",
-                "TimeMs"
-            );
-            for r in &abl.runs {
-                println!(
-                    "{:<28} | {:>7.4} | {:>7.4} | {:>7.4} | {:>6.2} | {:>6.3} | {:>5.1} | {:>6.1} | {:>5.3} | {:>6.3} | {:>6.3} | {:>6.0}",
-                    r.label,
-                    r.test_pred_mse,
-                    r.sigreg_global,
-                    r.sigreg_stratified,
-                    r.effective_rank,
-                    r.inter_stratum_sep,
-                    r.recall_at_1,
-                    r.recall_at_10,
-                    r.mrr,
-                    r.anomaly_auroc,
-                    r.complexity_probe_r2,
-                    r.train_ms,
-                );
-            }
-            if let Some(best) = abl.runs.last() {
-                println!(
-                    "\n[Stratified SIGReg Downstream] Complexity Probe (frozen z_type -> log(raw_proof_nodes)): R2={:.3}, MAE={:.3} | Unused-Hyp AUROC={:.3}",
-                    best.complexity_probe_r2,
-                    best.complexity_probe_mae,
-                    best.unused_hyp_auroc,
-                );
-                if !best.dedup_examples.is_empty() {
-                    println!("[Cross-Decl PermArena Structural Nearest Neighbors (cos sim)]:");
-                    for (a, b, sim) in &best.dedup_examples {
-                        println!("  cos={sim:.4}  {a}  <->  {b}");
-                    }
-                }
-            }
-            println!();
+            print_dag_lejepa_ablation(&abl, dag_epochs);
         }
         if !lejepa_mode && !pack_mode {
             return Ok(());

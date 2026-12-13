@@ -1165,7 +1165,11 @@ impl EppsPulley17 {
 
     /// Evaluates Epps–Pulley SIGReg over rows `indices` of `z` (`[N, D]`) along `M` unit slices
     /// `dirs` (`[M, D]`), adding `scale * d(SIGReg)/dZ` into `dz`.
-    pub fn loss_and_grad_subset(
+    /// When `center_subset` is true, regularizes the stratum-centered residuals `z_i - mu_S`
+    /// with exact backpropagation through the subset mean `mu_S`, keeping each stratum
+    /// isotropic `N(0, I_d)` while preserving inter-stratum centroid separation (`KindSp`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn loss_and_grad_subset_ex(
         &self,
         z: &[f64],
         d: usize,
@@ -1173,6 +1177,7 @@ impl EppsPulley17 {
         dirs: &[f64],
         num_slices: usize,
         scale: f64,
+        center_subset: bool,
         dz: &mut [f64],
     ) -> f64 {
         let b = indices.len();
@@ -1187,6 +1192,7 @@ impl EppsPulley17 {
 
         for m in 0..num_slices {
             let dir = &dirs[m * d..(m + 1) * d];
+            let mut u_sum = 0.0;
             for (bi, &row) in indices.iter().enumerate() {
                 let zr = &z[row * d..(row + 1) * d];
                 let mut dot = 0.0;
@@ -1194,7 +1200,14 @@ impl EppsPulley17 {
                     dot += zr[j] * dir[j];
                 }
                 u[bi] = dot;
+                u_sum += dot;
                 du[bi] = 0.0;
+            }
+            if center_subset {
+                let u_mean = u_sum * inv_b;
+                for bi in 0..b {
+                    u[bi] -= u_mean;
+                }
             }
 
             let mut slice_loss = 0.0f64;
@@ -1213,10 +1226,6 @@ impl EppsPulley17 {
                 let dr = ecf_re - self.phi[q];
                 slice_loss += wq * (dr * dr + ecf_im * ecf_im);
 
-                // d/du_bi [ wq * (dr^2 + ecf_im^2) ] = 2 * wq * tq / B * (-dr*sin(tq*u) + ecf_im*cos(tq*u))
-                // Notice: multiplying the loss by B cancels inv_b, matching the reference `* B` statistic!
-                // Here we keep the scale-invariant per-sample expectation (without `* B` blowup on Adam lr)
-                // by weighting with `scale * inv_m`, and report both raw and `* B` statistics.
                 let coeff = 2.0 * wq * tq * inv_b;
                 for bi in 0..b {
                     let ang = tq * u[bi];
@@ -1224,6 +1233,14 @@ impl EppsPulley17 {
                 }
             }
             total += slice_loss * inv_m;
+
+            if center_subset {
+                // Exact Jacobian through mean subtraction: dL/du_i = dL/du_tilde_i - mean(dL/du_tilde).
+                let du_mean = du.iter().sum::<f64>() * inv_b;
+                for bi in 0..b {
+                    du[bi] -= du_mean;
+                }
+            }
 
             let gscale = scale * inv_m;
             for (bi, &row) in indices.iter().enumerate() {
@@ -1235,6 +1252,19 @@ impl EppsPulley17 {
             }
         }
         total
+    }
+
+    pub fn loss_and_grad_subset(
+        &self,
+        z: &[f64],
+        d: usize,
+        indices: &[usize],
+        dirs: &[f64],
+        num_slices: usize,
+        scale: f64,
+        dz: &mut [f64],
+    ) -> f64 {
+        self.loss_and_grad_subset_ex(z, d, indices, dirs, num_slices, scale, false, dz)
     }
 }
 
@@ -1264,7 +1294,22 @@ fn sample_unit_slices(d: usize, num_slices: usize, rng: &mut u64) -> Vec<f64> {
 pub enum SigRegMode {
     None,
     Global,
-    StratifiedByKind,
+    StratifiedRaw,
+    StratifiedCentered,
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PremiseEvalReport {
+    pub num_eval_theorems: usize,
+    pub num_candidates: usize,
+    pub cos_r10: f64,
+    pub cos_r50: f64,
+    pub cos_mrr: f64,
+    pub bilin_r10: f64,
+    pub bilin_r50: f64,
+    pub bilin_mrr: f64,
+    pub random_r10: f64,
+    pub random_r50: f64,
 }
 
 #[derive(Clone, Debug)]
@@ -1294,8 +1339,11 @@ pub struct DagLejepaRunReport {
     pub mrr: f64,
     pub anomaly_auroc: f64,
     pub unused_hyp_auroc: f64,
+    pub unused_hyp_n_pos: usize,
+    pub unused_hyp_n_neg: usize,
     pub complexity_probe_r2: f64,
     pub complexity_probe_mae: f64,
+    pub premise_eval: PremiseEvalReport,
     pub train_ms: f64,
     pub dedup_examples: Vec<(String, String, f64)>,
 }
@@ -1409,7 +1457,8 @@ pub fn train_and_eval_dag_lejepa(
                         ep17.loss_and_grad_subset(&z1, d, &all_idx, &dirs, cfg.num_slices, reg_w, &mut dz1);
                         ep17.loss_and_grad_subset(&z2, d, &all_idx, &dirs, cfg.num_slices, reg_w, &mut dz2);
                     }
-                    SigRegMode::StratifiedByKind => {
+                    SigRegMode::StratifiedRaw | SigRegMode::StratifiedCentered => {
+                        let center = cfg.mode == SigRegMode::StratifiedCentered;
                         let mut strata: [Vec<usize>; 3] = [Vec::new(), Vec::new(), Vec::new()];
                         for (bi, &di) in chunk.iter().enumerate() {
                             strata[kind_stratum(dataset.decls[di].decl_kind)].push(bi);
@@ -1418,15 +1467,15 @@ pub fn train_and_eval_dag_lejepa(
                             strata.iter().filter(|s| s.len() >= 16).collect();
                         if active.is_empty() {
                             let all_idx: Vec<usize> = (0..b).collect();
-                            ep17.loss_and_grad_subset(&z0, d, &all_idx, &dirs, cfg.num_slices, reg_w, &mut dz0);
-                            ep17.loss_and_grad_subset(&z1, d, &all_idx, &dirs, cfg.num_slices, reg_w, &mut dz1);
-                            ep17.loss_and_grad_subset(&z2, d, &all_idx, &dirs, cfg.num_slices, reg_w, &mut dz2);
+                            ep17.loss_and_grad_subset_ex(&z0, d, &all_idx, &dirs, cfg.num_slices, reg_w, center, &mut dz0);
+                            ep17.loss_and_grad_subset_ex(&z1, d, &all_idx, &dirs, cfg.num_slices, reg_w, center, &mut dz1);
+                            ep17.loss_and_grad_subset_ex(&z2, d, &all_idx, &dirs, cfg.num_slices, reg_w, center, &mut dz2);
                         } else {
                             for st in &active {
                                 let sw = reg_w * (st.len() as f64 / b as f64);
-                                ep17.loss_and_grad_subset(&z0, d, st, &dirs, cfg.num_slices, sw, &mut dz0);
-                                ep17.loss_and_grad_subset(&z1, d, st, &dirs, cfg.num_slices, sw, &mut dz1);
-                                ep17.loss_and_grad_subset(&z2, d, st, &dirs, cfg.num_slices, sw, &mut dz2);
+                                ep17.loss_and_grad_subset_ex(&z0, d, st, &dirs, cfg.num_slices, sw, center, &mut dz0);
+                                ep17.loss_and_grad_subset_ex(&z1, d, st, &dirs, cfg.num_slices, sw, center, &mut dz1);
+                                ep17.loss_and_grad_subset_ex(&z2, d, st, &dirs, cfg.num_slices, sw, center, &mut dz2);
                             }
                         }
                     }
@@ -1522,7 +1571,7 @@ fn evaluate_dag_lejepa(
     let mut strat_w = 0.0f64;
     for st in &strata {
         if st.len() >= 16 {
-            let v = ep17.loss_and_grad_subset(&zt_te, d, st, &eval_dirs, 256, 0.0, &mut dummy_dz);
+            let v = ep17.loss_and_grad_subset_ex(&zt_te, d, st, &eval_dirs, 256, 0.0, true, &mut dummy_dz);
             sigreg_strat += v * (st.len() as f64);
             strat_w += st.len() as f64;
         }
@@ -1591,13 +1640,47 @@ fn evaluate_dag_lejepa(
         mis_res.push(sq);
     }
     let anomaly_auroc = compute_auroc(&clean_res, &mis_res);
-    let unused_hyp_auroc = if unused_scores.len() >= 4 && normal_scores.len() >= 4 {
+
+    // 2b. Natural UNUSED_HYP AUROC over ALL held-out theorems in the full dataset (not just the
+    // small test slice), so rare real UNUSED_HYP flags (~1.5% of corpus) have full statistical power.
+    let train_set: HashSet<usize> = train_ids.iter().copied().collect();
+    let mut nat_unused_res = Vec::new();
+    let mut nat_normal_res = Vec::new();
+    let mut normal_stride = 0usize;
+    for (di, decl) in dataset.decls.iter().enumerate() {
+        if train_set.contains(&di) || decl.decl_kind != 2 || decl.type_node_len == 0 || decl.proof_node_len == 0 {
+            continue;
+        }
+        let is_unused = (decl.decl_flags & DECL_FLAG_UNUSED_HYP) != 0;
+        if !is_unused {
+            normal_stride += 1;
+            if nat_normal_res.len() >= 1_500 || (dataset.decls.len() > 6_000 && normal_stride % 8 != 0) {
+                continue;
+            }
+        }
+        let (zt, _) = enc.forward(dataset.type_slice(decl));
+        let (zp, _) = enc.forward(dataset.proof_slice(decl));
+        let sq: f64 = zt.iter().zip(zp.iter()).map(|(a, b)| (a - b) * (a - b)).sum();
+        if is_unused {
+            nat_unused_res.push(sq);
+        } else {
+            nat_normal_res.push(sq);
+        }
+    }
+    let unused_hyp_n_pos = nat_unused_res.len();
+    let unused_hyp_n_neg = nat_normal_res.len();
+    let unused_hyp_auroc = if unused_hyp_n_pos >= 4 && unused_hyp_n_neg >= 4 {
+        compute_auroc(&nat_normal_res, &nat_unused_res)
+    } else if unused_scores.len() >= 4 && normal_scores.len() >= 4 {
         compute_auroc(&normal_scores, &unused_scores)
     } else {
         0.5
     };
 
-    // 3. Pre-Apoptosis Proof Complexity Linear Probe: frozen z_type -> log(1 + raw_proof_nodes).
+    // 3. True Proof-Free Premise Selection (type -> prior proof_deps without seeing v_proof).
+    let premise_eval = eval_proof_deps_premise_selection(dataset, enc, train_ids, test_ids);
+
+    // 4. Pre-Apoptosis Proof Complexity Linear Probe: frozen z_type -> log(1 + raw_proof_nodes).
     let (complexity_probe_r2, complexity_probe_mae) =
         fit_and_eval_complexity_probe(dataset, enc, train_ids, test_ids, &zt_te);
 
@@ -1648,10 +1731,310 @@ fn evaluate_dag_lejepa(
         mrr: mrr_sum / (pool.max(1) as f64),
         anomaly_auroc,
         unused_hyp_auroc,
+        unused_hyp_n_pos,
+        unused_hyp_n_neg,
         complexity_probe_r2,
         complexity_probe_mae,
+        premise_eval,
         train_ms,
         dedup_examples,
+    }
+}
+
+/// Evaluates genuine proof-free premise selection directly on the `.lbcj` dependency graph:
+/// given a held-out theorem's `PermArena` `z_type` (never touching `v_proof`), rank all prior
+/// `Def`/`Theorem`/`Opaque` `PermArena` declarations in the candidate library by:
+/// 1. Zero-shot cosine similarity `cos(z_goal, z_prem)`
+/// 2. Frozen-latent bilinear head `z_goal^T W z_prem` fit via InfoNCE on train-split `proof_deps`
+///
+/// Strictly enforces causal ordering (`cand_decl_idx < goal_decl_idx`) so future lemmas can
+/// never leak into the candidate pool.
+fn eval_proof_deps_premise_selection(
+    dataset: &LbcjDataset,
+    enc: &DagEncoder,
+    train_ids: &[usize],
+    test_ids: &[usize],
+) -> PremiseEvalReport {
+    let d = enc.d;
+    let mut cid_to_idx: HashMap<u32, usize> = HashMap::with_capacity(dataset.decls.len());
+    for (idx, decl) in dataset.decls.iter().enumerate() {
+        cid_to_idx.insert(decl.const_id, idx);
+    }
+
+    // Count how often each Def/Theorem/Opaque declaration is cited in any `proof_deps` slice,
+    // and build a library of the top 1,500 most-cited mathematical lemma/def premises.
+    let mut cite_freq: HashMap<usize, u32> = HashMap::new();
+    for decl in &dataset.decls {
+        if decl.decl_kind != 2 || decl.proof_dep_len == 0 {
+            continue;
+        }
+        let s = decl.proof_dep_off as usize;
+        let e = s + decl.proof_dep_len as usize;
+        for &cid in &dataset.deps[s..e] {
+            if let Some(&pidx) = cid_to_idx.get(&cid) {
+                let pk = dataset.decls[pidx].decl_kind;
+                if (pk == 1 || pk == 2 || pk == 3) && dataset.decls[pidx].type_node_len > 0 {
+                    *cite_freq.entry(pidx).or_insert(0) += 1;
+                }
+            }
+        }
+    }
+    let mut cands: Vec<(usize, u32)> = cite_freq.into_iter().collect();
+    cands.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    cands.truncate(1_500);
+    let cand_decls: Vec<usize> = cands.into_iter().map(|(idx, _)| idx).collect();
+    let n_cand = cand_decls.len();
+    if n_cand < 20 {
+        return PremiseEvalReport::default();
+    }
+    let mut decl_to_cand: HashMap<usize, usize> = HashMap::with_capacity(n_cand);
+    for (ci, &di) in cand_decls.iter().enumerate() {
+        decl_to_cand.insert(di, ci);
+    }
+
+    // Encode candidate PermArena `z_type` once (raw and L2-normalized).
+    let mut cand_z = vec![0.0f64; n_cand * d];
+    let mut cand_zn = vec![0.0f64; n_cand * d];
+    for (ci, &di) in cand_decls.iter().enumerate() {
+        let (z, _) = enc.forward(dataset.type_slice(&dataset.decls[di]));
+        let n = z.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+        for j in 0..d {
+            cand_z[ci * d + j] = z[j];
+            cand_zn[ci * d + j] = z[j] / n;
+        }
+    }
+
+    // Helper: collect causal prior candidate premises for a theorem `di`.
+    let prior_true_cands = |di: usize| -> Vec<usize> {
+        let decl = &dataset.decls[di];
+        let s = decl.proof_dep_off as usize;
+        let e = s + decl.proof_dep_len as usize;
+        let mut out = Vec::new();
+        for &cid in &dataset.deps[s..e] {
+            if let Some(&pidx) = cid_to_idx.get(&cid)
+                && pidx < di
+                && let Some(&ci) = decl_to_cand.get(&pidx)
+                && !out.contains(&ci)
+            {
+                out.push(ci);
+            }
+        }
+        out
+    };
+
+    // Build train (goal_z, pos_cand_idx) pairs for the lightweight d x d bilinear head W.
+    let mut tr_goals: Vec<(Vec<f64>, Vec<usize>, usize)> = Vec::new();
+    for &di in train_ids {
+        if dataset.decls[di].decl_kind != 2 {
+            continue;
+        }
+        let pos = prior_true_cands(di);
+        if !pos.is_empty() {
+            let (z, _) = enc.forward(dataset.type_slice(&dataset.decls[di]));
+            let n = z.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+            let zn: Vec<f64> = z.into_iter().map(|x| x / n).collect();
+            tr_goals.push((zn, pos, di));
+        }
+    }
+
+    // Initialize W = I_d (starts exactly at cosine similarity) and train with sampled InfoNCE.
+    let mut w = vec![0.0f64; d * d];
+    for i in 0..d {
+        w[i * d + i] = 1.0;
+    }
+    let mut m_w = vec![0.0f64; d * d];
+    let mut v_w = vec![0.0f64; d * d];
+    let mut rng = 0xD1CE_CAFE_F00D_1234u64;
+    let n_neg = 32usize.min(n_cand - 1);
+    let temp = 0.25f64;
+    let mut adam_step = 0i32;
+
+    if !tr_goals.is_empty() {
+        for _epoch in 0..8 {
+            let mut gw = vec![0.0f64; d * d];
+            let mut count = 0usize;
+            for (gz, pos_list, goal_di) in &tr_goals {
+                // Compute W^T gz once per goal (actually gz^T W = row vector)
+                let mut g_proj = vec![0.0f64; d];
+                for j in 0..d {
+                    let mut s = 0.0;
+                    for i in 0..d {
+                        s += gz[i] * w[i * d + j];
+                    }
+                    g_proj[j] = s;
+                }
+                for &pos_ci in pos_list.iter().take(4) {
+                    // Sample n_neg negatives strictly prior to goal_di (or random fallback).
+                    let mut cands_idx = Vec::with_capacity(1 + n_neg);
+                    cands_idx.push(pos_ci);
+                    let mut tries = 0usize;
+                    while cands_idx.len() < 1 + n_neg && tries < n_neg * 4 {
+                        tries += 1;
+                        let ci = (splitmix64(&mut rng) as usize) % n_cand;
+                        if cand_decls[ci] < *goal_di && !pos_list.contains(&ci) {
+                            cands_idx.push(ci);
+                        }
+                    }
+                    if cands_idx.len() < 2 {
+                        continue;
+                    }
+                    let mut logits = Vec::with_capacity(cands_idx.len());
+                    let mut max_l = f64::NEG_INFINITY;
+                    for &ci in &cands_idx {
+                        let pz = &cand_zn[ci * d..(ci + 1) * d];
+                        let mut dot = 0.0;
+                        for j in 0..d {
+                            dot += g_proj[j] * pz[j];
+                        }
+                        let l = dot / temp;
+                        if l > max_l {
+                            max_l = l;
+                        }
+                        logits.push(l);
+                    }
+                    let mut exp_sum = 0.0;
+                    for l in &mut logits {
+                        *l = (*l - max_l).exp();
+                        exp_sum += *l;
+                    }
+                    let inv_s = 1.0 / exp_sum.max(1e-12);
+                    // dL/d(g_proj) = (1/temp) * sum_k (p_k - y_k) * pz_k
+                    let mut dp = vec![0.0f64; d];
+                    for (k, &ci) in cands_idx.iter().enumerate() {
+                        let prob = logits[k] * inv_s;
+                        let coeff = (prob - if k == 0 { 1.0 } else { 0.0 }) / temp;
+                        let pz = &cand_zn[ci * d..(ci + 1) * d];
+                        for j in 0..d {
+                            dp[j] += coeff * pz[j];
+                        }
+                    }
+                    for i in 0..d {
+                        for j in 0..d {
+                            gw[i * d + j] += gz[i] * dp[j];
+                        }
+                    }
+                    count += 1;
+                }
+            }
+            if count > 0 {
+                adam_step += 1;
+                let inv_c = 1.0 / (count as f64);
+                let b1 = 0.9f64;
+                let b2 = 0.999f64;
+                let bc1 = 1.0 - b1.powi(adam_step);
+                let bc2 = 1.0 - b2.powi(adam_step);
+                for idx in 0..(d * d) {
+                    let g = gw[idx] * inv_c + 1e-3 * w[idx];
+                    m_w[idx] = b1 * m_w[idx] + (1.0 - b1) * g;
+                    v_w[idx] = b2 * v_w[idx] + (1.0 - b2) * g * g;
+                    w[idx] -= 0.05 * (m_w[idx] / bc1) / ((v_w[idx] / bc2).sqrt() + 1e-8);
+                }
+            }
+        }
+    }
+
+    // Evaluate both Zero-Shot Cosine and Bilinear Head on held-out test theorems.
+    let mut n_eval = 0usize;
+    let mut cos_r10_sum = 0.0;
+    let mut cos_r50_sum = 0.0;
+    let mut cos_mrr_sum = 0.0;
+    let mut bil_r10_sum = 0.0;
+    let mut bil_r50_sum = 0.0;
+    let mut bil_mrr_sum = 0.0;
+    let mut rand_r10_sum = 0.0;
+    let mut rand_r50_sum = 0.0;
+
+    for &di in test_ids {
+        if dataset.decls[di].decl_kind != 2 {
+            continue;
+        }
+        let pos = prior_true_cands(di);
+        if pos.is_empty() {
+            continue;
+        }
+        let prior_cands: Vec<usize> = (0..n_cand).filter(|&ci| cand_decls[ci] < di).collect();
+        if prior_cands.len() < 50 {
+            continue;
+        }
+
+        let (z, _) = enc.forward(dataset.type_slice(&dataset.decls[di]));
+        let n = z.iter().map(|x| x * x).sum::<f64>().sqrt().max(1e-12);
+        let gz: Vec<f64> = z.into_iter().map(|x| x / n).collect();
+        let mut g_proj = vec![0.0f64; d];
+        for j in 0..d {
+            let mut s = 0.0;
+            for i in 0..d {
+                s += gz[i] * w[i * d + j];
+            }
+            g_proj[j] = s;
+        }
+
+        let mut cos_scores: Vec<(f64, usize)> = Vec::with_capacity(prior_cands.len());
+        let mut bil_scores: Vec<(f64, usize)> = Vec::with_capacity(prior_cands.len());
+        for &ci in &prior_cands {
+            let pz = &cand_zn[ci * d..(ci + 1) * d];
+            let mut cs = 0.0;
+            let mut bs = 0.0;
+            for j in 0..d {
+                cs += gz[j] * pz[j];
+                bs += g_proj[j] * pz[j];
+            }
+            cos_scores.push((cs, ci));
+            bil_scores.push((bs, ci));
+        }
+
+        let score_ranking = |scores: &mut Vec<(f64, usize)>| -> (f64, f64, f64) {
+            scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+            let mut hit10 = 0usize;
+            let mut hit50 = 0usize;
+            let mut best_rank = usize::MAX;
+            for (r, &(_, ci)) in scores.iter().enumerate() {
+                if pos.contains(&ci) {
+                    if r < 10 {
+                        hit10 += 1;
+                    }
+                    if r < 50 {
+                        hit50 += 1;
+                    }
+                    if r + 1 < best_rank {
+                        best_rank = r + 1;
+                    }
+                }
+            }
+            let denom = pos.len() as f64;
+            let mrr = if best_rank < usize::MAX {
+                1.0 / (best_rank as f64)
+            } else {
+                0.0
+            };
+            (hit10 as f64 / denom, hit50 as f64 / denom, mrr)
+        };
+
+        let (cr10, cr50, cmrr) = score_ranking(&mut cos_scores);
+        let (br10, br50, bmrr) = score_ranking(&mut bil_scores);
+        cos_r10_sum += cr10;
+        cos_r50_sum += cr50;
+        cos_mrr_sum += cmrr;
+        bil_r10_sum += br10;
+        bil_r50_sum += br50;
+        bil_mrr_sum += bmrr;
+        rand_r10_sum += 10.0 / (prior_cands.len() as f64);
+        rand_r50_sum += 50.0 / (prior_cands.len() as f64);
+        n_eval += 1;
+    }
+
+    let nf = n_eval.max(1) as f64;
+    PremiseEvalReport {
+        num_eval_theorems: n_eval,
+        num_candidates: n_cand,
+        cos_r10: 100.0 * cos_r10_sum / nf,
+        cos_r50: 100.0 * cos_r50_sum / nf,
+        cos_mrr: cos_mrr_sum / nf,
+        bilin_r10: 100.0 * bil_r10_sum / nf,
+        bilin_r50: 100.0 * bil_r50_sum / nf,
+        bilin_mrr: bil_mrr_sum / nf,
+        random_r10: 100.0 * rand_r10_sum / nf,
+        random_r50: 100.0 * rand_r50_sum / nf,
     }
 }
 
@@ -1696,7 +2079,8 @@ pub fn run_dag_lejepa_ablation(
     let specs = [
         ("No-SIGReg (λ=0.00)", SigRegMode::None, 0.0),
         ("Global SIGReg (λ=0.05)", SigRegMode::Global, 0.05),
-        ("Stratified SIGReg (λ=0.05)", SigRegMode::StratifiedByKind, 0.05),
+        ("Stratified Raw (λ=0.05)", SigRegMode::StratifiedRaw, 0.05),
+        ("Stratified z-μ (λ=0.05)", SigRegMode::StratifiedCentered, 0.05),
     ];
     let mut runs = Vec::with_capacity(specs.len());
     let mut non_comm_delta = 0.0f64;
@@ -1715,7 +2099,7 @@ pub fn run_dag_lejepa_ablation(
             seed: 0x1337_BEEF_CAFE_0001,
         };
         let (enc, rep) = train_and_eval_dag_lejepa(dataset, &cfg, label, train_ids, test_ids);
-        if mode == SigRegMode::StratifiedByKind {
+        if mode == SigRegMode::StratifiedCentered {
             non_comm_delta = measure_non_commutativity(&enc);
         }
         runs.push(rep);
@@ -2191,6 +2575,50 @@ mod tests {
         assert!(
             max_rel < 1e-5,
             "analytic DAG BPTT + Epps-Pulley17 gradient drifted from central FD: max_rel={max_rel}"
+        );
+    }
+
+    #[test]
+    fn centered_epps_pulley17_analytic_gradient_matches_central_differences() {
+        let ep17 = EppsPulley17::new(3.0);
+        let d = 4usize;
+        let b = 6usize;
+        let mut rng = 0xDEAD_BEEF_1234_5678u64;
+        let dirs = sample_unit_slices(d, 16, &mut rng);
+        // Non-zero stratum mean (+3.5 shift) so centering is genuinely active!
+        let mut z: Vec<f64> = (0..(b * d)).map(|_| rand_normal(&mut rng) * 1.2 + 3.5).collect();
+        let idxs: Vec<usize> = (0..b).collect();
+        let mut dz = vec![0.0f64; b * d];
+        let _loss = ep17.loss_and_grad_subset_ex(&z, d, &idxs, &dirs, 16, 1.0, true, &mut dz);
+
+        // Shift invariance check: shifting all points by +100.0 leaves centered loss identical!
+        let z_shifted: Vec<f64> = z.iter().map(|v| v + 100.0).collect();
+        let mut dz_s = vec![0.0f64; b * d];
+        let l1 = ep17.loss_and_grad_subset_ex(&z, d, &idxs, &dirs, 16, 1.0, true, &mut dz_s);
+        let l2 = ep17.loss_and_grad_subset_ex(&z_shifted, d, &idxs, &dirs, 16, 1.0, true, &mut dz_s);
+        assert!(
+            (l1 - l2).abs() < 1e-12,
+            "centered SIGReg must be strictly shift-invariant: l1={l1} l2={l2}"
+        );
+
+        let eps = 1e-6;
+        let mut max_rel = 0.0f64;
+        for idx in 0..(b * d) {
+            let orig = z[idx];
+            z[idx] = orig + eps;
+            let mut tmp = vec![0.0f64; b * d];
+            let lp = ep17.loss_and_grad_subset_ex(&z, d, &idxs, &dirs, 16, 1.0, true, &mut tmp);
+            z[idx] = orig - eps;
+            let lm = ep17.loss_and_grad_subset_ex(&z, d, &idxs, &dirs, 16, 1.0, true, &mut tmp);
+            z[idx] = orig;
+            let num = (lp - lm) / (2.0 * eps);
+            let ana = dz[idx];
+            let rel = (num - ana).abs() / (num.abs() + ana.abs() + 1e-8);
+            max_rel = max_rel.max(rel);
+        }
+        assert!(
+            max_rel < 1e-5,
+            "centered Epps-Pulley17 analytic gradient drifted from central FD: max_rel={max_rel}"
         );
     }
 
