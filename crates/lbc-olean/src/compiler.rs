@@ -133,7 +133,10 @@ fn lower_modules(modules: &[LoadedModule]) -> Result<(Bundle, CompileStats), Ole
                     let replace = matches!(
                         (&pending[slot].info, ci),
                         (_, RawConstantInfo::Def { .. } | RawConstantInfo::Thm { .. })
-                            | (RawConstantInfo::Opaque { .. }, RawConstantInfo::Opaque { .. })
+                            | (
+                                RawConstantInfo::Axiom { .. } | RawConstantInfo::Opaque { .. },
+                                RawConstantInfo::Opaque { .. }
+                            )
                     );
                     if replace {
                         pending[slot].raw_mod = pm;

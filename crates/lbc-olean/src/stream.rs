@@ -630,9 +630,11 @@ impl OleanStreamSession {
 
             if let Some(bidx) = local_slot.get(nid) {
                 let prev_tag = batch[bidx as usize].ci_tag;
+                // `.olean.private` upgrades public `Axiom` (`0`) / `Opaque` (`3`) stubs into
+                // their real `Def` (`1`), `Thm` (`2`), or `Opaque` (`3`) bodies.
                 let replace = ci_hdr.m_tag == 1
                     || ci_hdr.m_tag == 2
-                    || (prev_tag == 3 && ci_hdr.m_tag == 3);
+                    || ((prev_tag == 0 || prev_tag == 3) && ci_hdr.m_tag == 3);
                 if replace {
                     batch[bidx as usize].ci_val = cv;
                     batch[bidx as usize].ci_tag = ci_hdr.m_tag;
@@ -1734,5 +1736,40 @@ mod tests {
             })
             .unwrap();
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn private_opaque_upgrades_public_axiom_stub_without_taint() {
+        let paths = default_lean_search_paths();
+        let Some(defs) = paths
+            .iter()
+            .map(|p| p.join("Init/Data/String/Defs.olean"))
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        let mut sess = OleanStreamSession::new(VerifyOptions::default());
+        sess.verify_enabled = false;
+        sess.analyze_enabled = false;
+        sess.digest_enabled = true;
+        sess.stream_module_graph(&defs, &paths)
+            .expect("stream Init/Data/String/Defs");
+
+        let cid = sess
+            .const_id_by_name("String.Internal.append")
+            .expect("String.Internal.append must exist in Init.Data.String.Defs");
+        assert!(
+            matches!(sess.decls[cid.0 as usize], ConstantInfo::Opaque(_)),
+            "expected .olean.private to upgrade public Axiom stub to Opaque, got {:?}",
+            sess.decls[cid.0 as usize]
+        );
+        let d = sess
+            .corpus
+            .get(cid)
+            .expect("digest missing for String.Internal.append");
+        assert!(
+            !d.taint.uses_custom_axiom(),
+            "String.Internal.append must not be tainted as a custom axiom"
+        );
     }
 }
