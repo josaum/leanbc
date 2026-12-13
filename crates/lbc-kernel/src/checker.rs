@@ -1,0 +1,2214 @@
+use crate::adaptive::{AdaptiveCtrl, AdaptiveMetrics};
+use crate::error::KernelError;
+use crate::inductive::{self, unwind_app};
+use crate::level;
+use alloc::string::String;
+use alloc::vec::Vec;
+use lbc_isa::{
+    Arena, BigNat, BinderInfo, Bundle, CM_IS_STRUCT_IND, CM_KIND_DEF, CM_KIND_MASK, ConstId,
+    ConstMetaTable, ConstantInfo, DefinitionSafety, ExprId, ExprKind, ExprTag, GenMap, GenSet,
+    LevelId, LevelNode, NameId, QuotKind, QuotVal, RecursorVal, ReducibilityHints, meta_hints,
+};
+use lbc_vm::{
+    KRuleHook, Vm, VmCaches, VmConfig, VmError, VmStats, WellKnown, abstract_fvars,
+    inst_expr_levels, instantiate_one, recompile_trusted_bytecode, replace_fvar,
+};
+
+#[derive(Copy, Clone, Debug)]
+pub struct VerifyOptions {
+    pub fuel_per_decl: u64,
+    pub check_unsafe: bool,
+}
+
+impl Default for VerifyOptions {
+    fn default() -> Self {
+        Self {
+            fuel_per_decl: 50_000_000,
+            check_unsafe: true,
+        }
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct VerifyReport {
+    pub decls_verified: usize,
+    pub axioms_used: Vec<String>,
+    pub vm_stats: VmStats,
+    pub adaptive_metrics: AdaptiveMetrics,
+}
+
+#[derive(Copy, Clone, Debug)]
+struct LocalDecl {
+    id: u32,
+    ty: ExprId,
+    val: Option<ExprId>,
+}
+
+/// Long-lived, zero-reallocation kernel scratch state reused across an entire stream of
+/// declarations. Clearing ephemeral caches between declarations takes ~3 ns (O(1) generation bump)
+/// while keeping crystallized `perm_whnf` warm until `AdaptiveCtrl` melts it.
+#[derive(Clone, Debug)]
+pub struct KernelScratch {
+    lctx: Vec<LocalDecl>,
+    next_fvar: u32,
+    infer_cache: GenMap<ExprId, ExprId>,
+    /// `0` = false, `1` = true.
+    defeq_cache: GenMap<(ExprId, ExprId), u8>,
+    wf_seen: GenSet<ExprId>,
+    wf_stack: Vec<ExprId>,
+    pub vm_caches: VmCaches,
+    pub vm_stats: VmStats,
+    pub adaptive: AdaptiveCtrl,
+}
+
+impl Default for KernelScratch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl KernelScratch {
+    pub fn new() -> Self {
+        Self {
+            lctx: Vec::with_capacity(64),
+            next_fvar: 1,
+            infer_cache: GenMap::with_capacity(1024),
+            defeq_cache: GenMap::with_capacity(1024),
+            wf_seen: GenSet::with_capacity(128),
+            wf_stack: Vec::with_capacity(64),
+            vm_caches: VmCaches::new(),
+            vm_stats: VmStats::default(),
+            adaptive: AdaptiveCtrl::new(),
+        }
+    }
+
+    /// O(1) logical reset of ephemeral per-declaration state (zero deallocations, zero writes),
+    /// keeping crystallized `perm_whnf` and `CoUnfoldTable` alive across declarations.
+    #[inline(always)]
+    pub fn reset_for_decl(&mut self) {
+        self.lctx.clear();
+        self.next_fvar = 1;
+        self.infer_cache.clear();
+        self.defeq_cache.clear();
+        self.vm_caches.clear_ephemeral();
+    }
+
+    /// Force an O(1) melt of the crystallized `perm_whnf` cache (e.g. when a cross-module
+    /// override replaces a previously stubbed constant).
+    #[inline(always)]
+    pub fn melt_perm_cache(&mut self) {
+        self.vm_caches.melt_perm();
+    }
+}
+
+/// Core Lean-4-compatible CIC Typechecker backed by `lbc-vm` with **zero hot-path cloning**,
+/// **zero hot-path string formatting**, **bit-31 dual-arena apoptosis**, and **Holland-schema dispatch**.
+pub struct TypeChecker<'a, 's> {
+    pub arena: &'a mut Arena,
+    pub decls: &'a [ConstantInfo],
+    pub meta: &'a ConstMetaTable,
+    pub code: &'a [u32],
+    pub wk: &'a WellKnown,
+    scratch: &'s mut KernelScratch,
+    current_const_id: ConstId,
+    current_is_safe: bool,
+    allow_forward_unsafe: bool,
+    pub(crate) visible_limit: usize,
+    pub(crate) verified_bitmap: Option<&'a [u64]>,
+    pub(crate) allowed_mutual: Option<&'a [ConstId]>,
+    pub(crate) allow_self_rec: Option<ConstId>,
+    current_name_id: NameId,
+    fuel: u64,
+    depth: u32,
+}
+
+/// Zero-clone, zero-allocation adapter hooking `TypeChecker` directly into `lbc-vm`'s K-rule
+/// and structure-eta callbacks using `GenMap::placeholder()` swaps.
+struct KernelKHook<'b, 'a> {
+    decls: &'a [ConstantInfo],
+    meta: &'a ConstMetaTable,
+    code: &'a [u32],
+    wk: &'a WellKnown,
+    lctx: &'b mut Vec<LocalDecl>,
+    next_fvar: &'b mut u32,
+    infer_cache: &'b mut GenMap<ExprId, ExprId>,
+    defeq_cache: &'b mut GenMap<(ExprId, ExprId), u8>,
+    adaptive: &'b mut AdaptiveCtrl,
+    visible_limit: usize,
+    verified_bitmap: Option<&'a [u64]>,
+    allow_forward_unsafe: bool,
+    allowed_mutual: Option<&'a [ConstId]>,
+    allow_self_rec: Option<ConstId>,
+    fuel: u64,
+    depth: u32,
+}
+
+impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
+    #[inline]
+    fn lookup_let_fvar(&self, fvar_id: u32) -> Option<ExprId> {
+        self.lctx
+            .iter()
+            .rev()
+            .find(|d| d.id == fvar_id)
+            .and_then(|d| d.val)
+    }
+
+    fn check_k_reduction(
+        &mut self,
+        arena: &mut Arena,
+        caches: &mut VmCaches,
+        rec: &RecursorVal,
+        rec_levels: &[LevelId],
+        args: &[ExprId],
+    ) -> Result<bool, VmError> {
+        if self.depth > 64 {
+            return Ok(false);
+        }
+        let major_idx = rec.major_idx();
+        let Some(&major) = args.get(major_idx) else {
+            return Ok(false);
+        };
+        if rec.rules.len() != 1 {
+            return Ok(false);
+        }
+        let ctor_id = rec.rules[0].ctor;
+        let Some(ConstantInfo::Ctor(cval)) = self.decls.get(ctor_id.0 as usize) else {
+            return Ok(false);
+        };
+
+        // Zero-allocation swap into scoped scratch!
+        let saved_lctx_len = self.lctx.len();
+        let mut temp = KernelScratch {
+            lctx: core::mem::take(self.lctx),
+            next_fvar: *self.next_fvar,
+            infer_cache: core::mem::replace(self.infer_cache, GenMap::placeholder()),
+            defeq_cache: core::mem::replace(self.defeq_cache, GenMap::placeholder()),
+            wf_seen: GenSet::with_capacity(0),
+            wf_stack: Vec::new(),
+            vm_caches: core::mem::replace(caches, VmCaches::placeholder()),
+            vm_stats: VmStats::default(),
+            adaptive: core::mem::take(self.adaptive),
+        };
+
+        let result = {
+            let mut sub = TypeChecker {
+                arena,
+                decls: self.decls,
+                meta: self.meta,
+                code: self.code,
+                wk: self.wk,
+                scratch: &mut temp,
+                current_const_id: ConstId(0),
+                current_is_safe: false,
+                allow_forward_unsafe: self.allow_forward_unsafe,
+                visible_limit: self.visible_limit,
+                verified_bitmap: self.verified_bitmap,
+                allowed_mutual: self.allowed_mutual,
+                allow_self_rec: self.allow_self_rec,
+                current_name_id: NameId(0),
+                fuel: self.fuel / 4 + 1,
+                depth: self.depth + 1,
+            };
+            sub.check_k_inner(cval, rec, rec_levels, args, major)
+        };
+
+        temp.lctx.truncate(saved_lctx_len);
+        *self.lctx = temp.lctx;
+        *self.next_fvar = temp.next_fvar;
+        *self.infer_cache = temp.infer_cache;
+        *self.defeq_cache = temp.defeq_cache;
+        *caches = temp.vm_caches;
+        *self.adaptive = temp.adaptive;
+        Ok(result)
+    }
+
+    fn to_ctor_when_structure(
+        &mut self,
+        arena: &mut Arena,
+        caches: &mut VmCaches,
+        rec: &RecursorVal,
+        major: ExprId,
+    ) -> Result<Option<(ConstId, Vec<ExprId>)>, VmError> {
+        if self.depth > 64 || rec.rules.len() != 1 || rec.num_indices != 0 {
+            return Ok(None);
+        }
+        let ctor_id = rec.rules[0].ctor;
+        let Some(ConstantInfo::Ctor(cval)) = self.decls.get(ctor_id.0 as usize) else {
+            return Ok(None);
+        };
+        if (self.meta.get(cval.induct) & CM_IS_STRUCT_IND) == 0 {
+            return Ok(None);
+        }
+
+        let saved_lctx_len = self.lctx.len();
+        let mut temp = KernelScratch {
+            lctx: core::mem::take(self.lctx),
+            next_fvar: *self.next_fvar,
+            infer_cache: core::mem::replace(self.infer_cache, GenMap::placeholder()),
+            defeq_cache: core::mem::replace(self.defeq_cache, GenMap::placeholder()),
+            wf_seen: GenSet::with_capacity(0),
+            wf_stack: Vec::new(),
+            vm_caches: core::mem::replace(caches, VmCaches::placeholder()),
+            vm_stats: VmStats::default(),
+            adaptive: core::mem::take(self.adaptive),
+        };
+
+        let result = {
+            let mut sub = TypeChecker {
+                arena,
+                decls: self.decls,
+                meta: self.meta,
+                code: self.code,
+                wk: self.wk,
+                scratch: &mut temp,
+                current_const_id: ConstId(0),
+                current_is_safe: false,
+                allow_forward_unsafe: self.allow_forward_unsafe,
+                visible_limit: self.visible_limit,
+                verified_bitmap: self.verified_bitmap,
+                allowed_mutual: self.allowed_mutual,
+                allow_self_rec: self.allow_self_rec,
+                current_name_id: NameId(0),
+                fuel: self.fuel / 4 + 1,
+                depth: self.depth + 1,
+            };
+            sub.struct_eta_inner(ctor_id, cval, major)
+        };
+
+        temp.lctx.truncate(saved_lctx_len);
+        *self.lctx = temp.lctx;
+        *self.next_fvar = temp.next_fvar;
+        *self.infer_cache = temp.infer_cache;
+        *self.defeq_cache = temp.defeq_cache;
+        *caches = temp.vm_caches;
+        *self.adaptive = temp.adaptive;
+        Ok(result)
+    }
+}
+
+impl<'a, 's> TypeChecker<'a, 's> {
+    #[inline]
+    pub fn new(
+        arena: &'a mut Arena,
+        decls: &'a [ConstantInfo],
+        meta: &'a ConstMetaTable,
+        code: &'a [u32],
+        wk: &'a WellKnown,
+        scratch: &'s mut KernelScratch,
+        opts: VerifyOptions,
+    ) -> Self {
+        let limit = decls.len();
+        Self {
+            arena,
+            decls,
+            meta,
+            code,
+            wk,
+            scratch,
+            current_const_id: ConstId(0),
+            current_is_safe: true,
+            allow_forward_unsafe: false,
+            visible_limit: limit,
+            verified_bitmap: None,
+            allowed_mutual: None,
+            allow_self_rec: None,
+            current_name_id: NameId(0),
+            fuel: opts.fuel_per_decl,
+            depth: 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_const_visible(&self, id: ConstId) -> bool {
+        let idx = id.0 as usize;
+        let already_verified = match self.verified_bitmap {
+            Some(bm) => bm
+                .get(idx >> 6)
+                .is_some_and(|&w| (w & (1u64 << (idx & 63))) != 0),
+            None => idx < self.visible_limit,
+        };
+        if already_verified || self.allow_forward_unsafe {
+            return true;
+        }
+        if self.allow_self_rec == Some(id) {
+            return true;
+        }
+        if let Some(mutual) = self.allowed_mutual {
+            if mutual.contains(&id) {
+                return true;
+            }
+            if let Some(d) = self.decls.get(idx) {
+                match d {
+                    ConstantInfo::Ctor(cv) if mutual.contains(&cv.induct) => return true,
+                    ConstantInfo::Rec(rv) if self.allow_self_rec.is_some() && rv.all == mutual => {
+                        return true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        false
+    }
+
+    #[cold]
+    fn current_name(&self) -> String {
+        self.arena.format_name(self.current_name_id)
+    }
+
+    fn check_k_inner(
+        &mut self,
+        cval: &lbc_isa::ConstructorVal,
+        rec: &RecursorVal,
+        rec_levels: &[LevelId],
+        args: &[ExprId],
+        major: ExprId,
+    ) -> bool {
+        let Ok(major_ty) = self.infer_type(major) else {
+            return false;
+        };
+        let Ok(major_ty_whnf) = self.whnf(major_ty) else {
+            return false;
+        };
+        let (m_head, m_args) = unwind_app(self.arena, major_ty_whnf);
+        let m_ind_ok = matches!(
+            self.arena.expr_kind(m_head),
+            ExprKind::Const { id, .. } if id == cval.induct
+        );
+        if !m_ind_ok || m_args.len() != (rec.num_params + rec.num_indices) as usize {
+            return false;
+        }
+        let ctor_lvls = if rec_levels.len() > cval.header.level_params.len() {
+            &rec_levels[rec_levels.len() - cval.header.level_params.len()..]
+        } else {
+            rec_levels
+        };
+        let mut ctor_ty = inst_expr_levels(self.arena, cval.header.ty, ctor_lvls);
+        for &p in &args[..rec.num_params as usize] {
+            let Ok(w) = self.whnf(ctor_ty) else {
+                return false;
+            };
+            if let ExprKind::Pi { body, .. } = self.arena.expr_kind(w) {
+                ctor_ty = instantiate_one(self.arena, body, p);
+            } else {
+                return false;
+            }
+        }
+        let Ok(ctor_ty_whnf) = self.whnf(ctor_ty) else {
+            return false;
+        };
+        let (_, c_args) = unwind_app(self.arena, ctor_ty_whnf);
+        if c_args.len() != m_args.len() {
+            return false;
+        }
+        for i in (rec.num_params as usize)..m_args.len() {
+            match self.is_def_eq(m_args[i], c_args[i]) {
+                Ok(true) => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    fn struct_eta_inner(
+        &mut self,
+        ctor_id: ConstId,
+        cval: &lbc_isa::ConstructorVal,
+        major: ExprId,
+    ) -> Option<(ConstId, Vec<ExprId>)> {
+        let major_ty = self.infer_type(major).ok()?;
+        let major_ty_whnf = self.whnf(major_ty).ok()?;
+        let (head, params) = unwind_app(self.arena, major_ty_whnf);
+        let head_ok = matches!(
+            self.arena.expr_kind(head),
+            ExprKind::Const { id, .. } if id == cval.induct
+        );
+        if !head_ok || params.len() != cval.num_params as usize {
+            return None;
+        }
+        if let Ok(s_ty) = self.infer_type(major_ty_whnf) {
+            if let Ok(u) = self.ensure_sort(s_ty) {
+                if level::is_zero(self.arena, u) {
+                    return None;
+                }
+            }
+        }
+        let mut ctor_args = Vec::with_capacity((cval.num_params + cval.num_fields) as usize);
+        ctor_args.extend_from_slice(&params);
+        for i in 0..cval.num_fields {
+            ctor_args.push(self.arena.mk_proj(cval.induct, i, major));
+        }
+        Some((ctor_id, ctor_args))
+    }
+
+    #[inline(always)]
+    pub fn get_decl(&self, id: ConstId) -> Option<&'a ConstantInfo> {
+        self.decls.get(id.0 as usize)
+    }
+
+    #[inline(always)]
+    pub fn lctx_len(&self) -> usize {
+        self.scratch.lctx.len()
+    }
+
+    #[inline(always)]
+    pub fn truncate_lctx(&mut self, len: usize) {
+        self.scratch.lctx.truncate(len);
+    }
+
+    #[inline]
+    pub fn push_local(&mut self, ty: ExprId, val: Option<ExprId>) -> ExprId {
+        let id = self.scratch.next_fvar;
+        self.scratch.next_fvar += 1;
+        self.scratch.lctx.push(LocalDecl { id, ty, val });
+        self.arena.mk_fvar(id)
+    }
+
+    #[inline]
+    fn lookup_local(&self, id: u32) -> Option<LocalDecl> {
+        self.scratch.lctx.iter().rev().find(|d| d.id == id).copied()
+    }
+
+    fn run_vm_whnf(&mut self, expr: ExprId, unfold_defs: bool) -> Result<ExprId, KernelError> {
+        // 1-cycle zero-divisor leaf check: skip GenMap hashing & Vm construction entirely!
+        let node = self.arena.expr_node(expr);
+        if node.is_whnf_leaf() {
+            return Ok(expr);
+        }
+        if node.tag == ExprTag::Const {
+            let cid = ConstId(node.a & 0x00ff_ffff);
+            if !unfold_defs || (self.meta.get(cid) & CM_KIND_MASK) != CM_KIND_DEF {
+                return Ok(expr);
+            }
+        }
+        if node.tag == ExprTag::FVar && self.lookup_local(node.a).and_then(|d| d.val).is_none() {
+            return Ok(expr);
+        }
+
+        if unfold_defs {
+            if !expr.is_scratch() {
+                let (hit, probes) = self.scratch.vm_caches.perm_whnf.get_instrumented(expr);
+                self.scratch.vm_caches.win_lookups += 1;
+                self.scratch.vm_caches.win_probes += probes as u64;
+                if let Some(cached) = hit {
+                    self.scratch.vm_caches.win_perm_hits += 1;
+                    return Ok(cached);
+                }
+            }
+            let (hit, probes) = self.scratch.vm_caches.whnf.get_instrumented(expr);
+            self.scratch.vm_caches.win_lookups += 1;
+            self.scratch.vm_caches.win_probes += probes as u64;
+            if let Some(cached) = hit {
+                self.scratch.vm_caches.win_scratch_hits += 1;
+                return Ok(cached);
+            }
+        } else {
+            let (hit, probes) = self.scratch.vm_caches.whnf_core.get_instrumented(expr);
+            self.scratch.vm_caches.win_lookups += 1;
+            self.scratch.vm_caches.win_probes += probes as u64;
+            if let Some(cached) = hit {
+                self.scratch.vm_caches.win_scratch_hits += 1;
+                return Ok(cached);
+            }
+        }
+
+        let orig = expr;
+        let mut cur = expr;
+        let mut vm = Vm::new(
+            self.decls,
+            self.meta,
+            self.code,
+            self.wk,
+            &mut self.scratch.vm_caches,
+            VmConfig { fuel: self.fuel },
+        );
+        let result = loop {
+            let mut khook = KernelKHook {
+                decls: self.decls,
+                meta: self.meta,
+                code: self.code,
+                wk: self.wk,
+                lctx: &mut self.scratch.lctx,
+                next_fvar: &mut self.scratch.next_fvar,
+                infer_cache: &mut self.scratch.infer_cache,
+                defeq_cache: &mut self.scratch.defeq_cache,
+                adaptive: &mut self.scratch.adaptive,
+                visible_limit: self.visible_limit,
+                verified_bitmap: self.verified_bitmap,
+                allow_forward_unsafe: self.allow_forward_unsafe,
+                allowed_mutual: self.allowed_mutual,
+                allow_self_rec: self.allow_self_rec,
+                fuel: vm.fuel,
+                depth: self.depth + 1,
+            };
+            let next = if unfold_defs {
+                vm.whnf_with_k(self.arena, cur, &mut khook)
+            } else {
+                vm.whnf_core_with_k(self.arena, cur, &mut khook)
+            };
+            let next = match next {
+                Ok(n) => n,
+                Err(e) => break Err(KernelError::from(e)),
+            };
+
+            if unfold_defs
+                && !self.scratch.lctx.is_empty()
+                && self.arena.expr_node(next).has_fvar()
+            {
+                let mut head = next;
+                while let ExprKind::App { fn_expr, .. } = self.arena.expr_kind(head) {
+                    head = fn_expr;
+                }
+                if let ExprKind::FVar(fid) = self.arena.expr_kind(head) {
+                    if let Some(LocalDecl { val: Some(v), .. }) = self
+                        .scratch
+                        .lctx
+                        .iter()
+                        .rev()
+                        .find(|d| d.id == fid)
+                        .copied()
+                    {
+                        let (_, args) = unwind_app(self.arena, next);
+                        let mut rebuilt = v;
+                        for a in args {
+                            rebuilt = self.arena.mk_app(rebuilt, a);
+                        }
+                        cur = rebuilt;
+                        continue;
+                    }
+                }
+            }
+            break Ok(next);
+        };
+        self.fuel = vm.fuel;
+        let s = vm.stats;
+        drop(vm);
+        self.add_vm_stats(s);
+        if let Ok(res) = result {
+            if unfold_defs {
+                if !orig.is_scratch()
+                    && !res.is_scratch()
+                    && !node.has_fvar()
+                    && !node.has_loose_bvars()
+                {
+                    self.scratch.vm_caches.perm_whnf.insert(orig, res);
+                } else {
+                    self.scratch.vm_caches.whnf.insert(orig, res);
+                }
+            } else {
+                self.scratch.vm_caches.whnf_core.insert(orig, res);
+            }
+        }
+        result
+    }
+
+    #[inline(always)]
+    fn add_vm_stats(&mut self, s: VmStats) {
+        self.scratch.vm_stats.bytecode_steps += s.bytecode_steps;
+        self.scratch.vm_stats.bytecode_calls += s.bytecode_calls;
+        self.scratch.vm_stats.nat_fast_ops += s.nat_fast_ops;
+        self.scratch.vm_stats.rec_reductions += s.rec_reductions;
+        self.scratch.vm_stats.proj_reductions += s.proj_reductions;
+        self.scratch.vm_stats.quot_reductions += s.quot_reductions;
+    }
+
+    #[inline]
+    pub fn whnf_core(&mut self, expr: ExprId) -> Result<ExprId, KernelError> {
+        self.run_vm_whnf(expr, false)
+    }
+
+    #[inline]
+    pub fn whnf(&mut self, expr: ExprId) -> Result<ExprId, KernelError> {
+        self.run_vm_whnf(expr, true)
+    }
+
+    pub fn ensure_sort(&mut self, ty: ExprId) -> Result<LevelId, KernelError> {
+        let w = self.whnf(ty)?;
+        match self.arena.expr_kind(w) {
+            ExprKind::Sort(u) => Ok(u),
+            _ => Err(KernelError::ExpectedSort(w)),
+        }
+    }
+
+    #[inline]
+    pub fn ensure_sort_type(&mut self, ty: ExprId) -> Result<LevelId, KernelError> {
+        let s_ty = self.infer_type(ty)?;
+        self.ensure_sort(s_ty)
+    }
+
+    pub fn infer_type_in_empty_lctx(&mut self, expr: ExprId) -> Result<ExprId, KernelError> {
+        let saved = core::mem::take(&mut self.scratch.lctx);
+        let res = self.infer_type(expr);
+        self.scratch.lctx = saved;
+        res
+    }
+
+    // =========================================================================
+    // Bidirectional CIC Type Inference
+    // =========================================================================
+
+    pub fn infer_type(&mut self, expr: ExprId) -> Result<ExprId, KernelError> {
+        if let Some(ty) = self.scratch.infer_cache.get(expr) {
+            return Ok(ty);
+        }
+        if self.depth > 512 {
+            return Err(KernelError::RecursionLimit(self.current_name()));
+        }
+        self.depth += 1;
+        let ty = self.infer_type_uncached(expr);
+        self.depth -= 1;
+        let ty = ty?;
+        self.scratch.infer_cache.insert(expr, ty);
+        Ok(ty)
+    }
+
+    fn infer_type_uncached(&mut self, expr: ExprId) -> Result<ExprId, KernelError> {
+        match self.arena.expr_kind(expr) {
+            ExprKind::BVar(idx) => Err(KernelError::UnexpectedBVar(idx)),
+            ExprKind::FVar(id) => self
+                .lookup_local(id)
+                .map(|d| d.ty)
+                .ok_or(KernelError::UnknownFVar(id)),
+
+            ExprKind::Sort(u) => {
+                let su = self.arena.lvl_succ(u);
+                Ok(self.arena.mk_sort(su))
+            }
+
+            ExprKind::Const { id, levels } => {
+                if !self.is_const_visible(id) {
+                    return Err(KernelError::ForwardOrSelfRef {
+                        decl: self.current_const_id,
+                        target: id,
+                    });
+                }
+                let lvls_len = levels.len();
+                let decl = self.get_decl(id).ok_or(KernelError::UnknownConst(id))?;
+                let h = decl.header();
+                if lvls_len != h.level_params.len() {
+                    return Err(KernelError::LevelArityMismatch {
+                        const_id: id,
+                        expected: h.level_params.len(),
+                        actual: lvls_len,
+                    });
+                }
+                if self.current_is_safe && decl.is_unsafe() {
+                    return Err(KernelError::UnsafeDependency {
+                        safe_const: self.current_name(),
+                        unsafe_dep: id,
+                    });
+                }
+                if lvls_len == 0 || !self.arena.expr_node(h.ty).has_level_param() {
+                    return Ok(h.ty);
+                }
+                if lvls_len <= 8 {
+                    let mut buf = [LevelId(0); 8];
+                    buf[..lvls_len].copy_from_slice(levels);
+                    Ok(inst_expr_levels(self.arena, h.ty, &buf[..lvls_len]))
+                } else {
+                    let lvls = levels.to_vec();
+                    Ok(inst_expr_levels(self.arena, h.ty, &lvls))
+                }
+            }
+
+            ExprKind::App { fn_expr, arg } => {
+                let fn_ty = self.infer_type(fn_expr)?;
+                let fn_ty_whnf = self.whnf(fn_ty)?;
+                let (dom, body) = match self.arena.expr_kind(fn_ty_whnf) {
+                    ExprKind::Pi {
+                        binder_type, body, ..
+                    } => (binder_type, body),
+                    _ => {
+                        return Err(KernelError::ExpectedPi {
+                            const_name: self.current_name(),
+                            got: fn_ty_whnf,
+                        });
+                    }
+                };
+                let arg_ty = self.infer_type(arg)?;
+                if !self.is_def_eq(arg_ty, dom)? {
+                    return Err(KernelError::TypeMismatch {
+                        const_name: self.current_name(),
+                        expected: dom,
+                        actual: arg_ty,
+                    });
+                }
+                Ok(instantiate_one(self.arena, body, arg))
+            }
+
+            ExprKind::Lam { .. } => {
+                let saved = self.lctx_len();
+                let mut binders: Vec<(NameId, ExprId, BinderInfo, u32)> = Vec::new();
+                let mut cur = expr;
+                while let ExprKind::Lam {
+                    binder_name,
+                    binder_type,
+                    body,
+                    binder_info,
+                } = self.arena.expr_kind(cur)
+                {
+                    let dom_ty = self.infer_type(binder_type)?;
+                    self.ensure_sort(dom_ty)?;
+                    let fv = self.push_local(binder_type, None);
+                    let fv_id = match self.arena.expr_kind(fv) {
+                        ExprKind::FVar(i) => i,
+                        _ => unreachable!(),
+                    };
+                    binders.push((binder_name, binder_type, binder_info, fv_id));
+                    cur = instantiate_one(self.arena, body, fv);
+                }
+                let body_ty = self.infer_type(cur)?;
+                self.truncate_lctx(saved);
+
+                let fvar_ids: Vec<u32> = binders.iter().map(|b| b.3).collect();
+                let mut res = abstract_fvars(self.arena, body_ty, &fvar_ids);
+                for i in (0..binders.len()).rev() {
+                    let (bname, bty, bi, _) = binders[i];
+                    let dom_abs = abstract_fvars(self.arena, bty, &fvar_ids[..i]);
+                    res = self.arena.mk_pi(bname, dom_abs, res, bi);
+                }
+                Ok(res)
+            }
+
+            ExprKind::Pi { .. } => {
+                let saved = self.lctx_len();
+                let mut dom_levels = Vec::new();
+                let mut cur = expr;
+                while let ExprKind::Pi {
+                    binder_type, body, ..
+                } = self.arena.expr_kind(cur)
+                {
+                    let dom_ty = self.infer_type(binder_type)?;
+                    let u = self.ensure_sort(dom_ty)?;
+                    dom_levels.push(u);
+                    let fv = self.push_local(binder_type, None);
+                    cur = instantiate_one(self.arena, body, fv);
+                }
+                let body_ty = self.infer_type(cur)?;
+                let mut acc = self.ensure_sort(body_ty)?;
+                self.truncate_lctx(saved);
+                for u in dom_levels.into_iter().rev() {
+                    acc = self.arena.lvl_imax(u, acc);
+                }
+                Ok(self.arena.mk_sort(acc))
+            }
+
+            ExprKind::Let { ty, val, body, .. } => {
+                let ty_sort = self.infer_type(ty)?;
+                self.ensure_sort(ty_sort)?;
+                let val_ty = self.infer_type(val)?;
+                if !self.is_def_eq(val_ty, ty)? {
+                    return Err(KernelError::TypeMismatch {
+                        const_name: self.current_name(),
+                        expected: ty,
+                        actual: val_ty,
+                    });
+                }
+                let saved = self.lctx_len();
+                let fv = self.push_local(ty, Some(val));
+                let fv_id = match self.arena.expr_kind(fv) {
+                    ExprKind::FVar(i) => i,
+                    _ => unreachable!(),
+                };
+                let opened = instantiate_one(self.arena, body, fv);
+                let body_ty = self.infer_type(opened)?;
+                self.truncate_lctx(saved);
+                Ok(replace_fvar(self.arena, body_ty, fv_id, val))
+            }
+
+            ExprKind::LitNatSmall(_) | ExprKind::LitNatBig(_) => {
+                let nat_id = self.wk.nat.ok_or(KernelError::MissingWellKnown("Nat"))?;
+                Ok(self.arena.mk_const(nat_id, &[]))
+            }
+
+            ExprKind::LitStr(_) => {
+                let str_id = self
+                    .wk
+                    .string
+                    .ok_or(KernelError::MissingWellKnown("String"))?;
+                Ok(self.arena.mk_const(str_id, &[]))
+            }
+
+            ExprKind::Proj {
+                type_id,
+                field_idx,
+                struct_expr,
+            } => self.infer_proj(type_id, field_idx, struct_expr),
+        }
+    }
+
+    fn infer_proj(
+        &mut self,
+        type_id: ConstId,
+        field_idx: u32,
+        struct_expr: ExprId,
+    ) -> Result<ExprId, KernelError> {
+        let s_ty = self.infer_type(struct_expr)?;
+        let s_ty_whnf = self.whnf(s_ty)?;
+        let (head, args) = unwind_app(self.arena, s_ty_whnf);
+        let (head_id, head_lvls) = match self.arena.expr_kind(head) {
+            ExprKind::Const { id, levels } => (id, levels.to_vec()),
+            _ => {
+                return Err(KernelError::InvalidProj {
+                    type_id,
+                    field_idx,
+                    reason: "struct expression does not have an inductive type",
+                });
+            }
+        };
+        if head_id != type_id {
+            return Err(KernelError::InvalidProj {
+                type_id,
+                field_idx,
+                reason: "projection type_id does not match struct type",
+            });
+        }
+        let Some(ConstantInfo::Induct(ind)) = self.get_decl(type_id) else {
+            return Err(KernelError::InvalidProj {
+                type_id,
+                field_idx,
+                reason: "projection target is not an inductive type",
+            });
+        };
+        if ind.ctors.len() != 1 || ind.num_indices != 0 {
+            return Err(KernelError::InvalidProj {
+                type_id,
+                field_idx,
+                reason: "projection requires a single-constructor 0-index structure",
+            });
+        }
+        if args.len() != ind.num_params as usize {
+            return Err(KernelError::InvalidProj {
+                type_id,
+                field_idx,
+                reason: "struct type parameter count mismatch",
+            });
+        }
+        let Some(ConstantInfo::Ctor(cval)) = self.get_decl(ind.ctors[0]) else {
+            return Err(KernelError::InvalidProj {
+                type_id,
+                field_idx,
+                reason: "missing structure constructor",
+            });
+        };
+        if field_idx >= cval.num_fields {
+            return Err(KernelError::InvalidProj {
+                type_id,
+                field_idx,
+                reason: "projection field index out of bounds",
+            });
+        }
+
+        let s_sort_ty = self.infer_type(s_ty_whnf)?;
+        let s_sort = self.ensure_sort(s_sort_ty)?;
+        let struct_is_prop = level::is_zero(self.arena, s_sort);
+
+        let mut cty = inst_expr_levels(self.arena, cval.header.ty, &head_lvls);
+        for &p in &args {
+            cty = self.whnf(cty)?;
+            match self.arena.expr_kind(cty) {
+                ExprKind::Pi { body, .. } => cty = instantiate_one(self.arena, body, p),
+                _ => {
+                    return Err(KernelError::InvalidProj {
+                        type_id,
+                        field_idx,
+                        reason: "malformed structure constructor parameter telescope",
+                    });
+                }
+            }
+        }
+        for i in 0..field_idx {
+            cty = self.whnf(cty)?;
+            match self.arena.expr_kind(cty) {
+                ExprKind::Pi {
+                    binder_type, body, ..
+                } => {
+                    if struct_is_prop {
+                        let f_sort_ty = self.infer_type(binder_type)?;
+                        let f_sort = self.ensure_sort(f_sort_ty)?;
+                        if !level::is_zero(self.arena, f_sort) {
+                            return Err(KernelError::PropEliminationForbidden {
+                                const_name: self.current_name(),
+                                detail: "cannot project across non-Prop field of a Prop structure",
+                            });
+                        }
+                    }
+                    let prev_proj = self.arena.mk_proj(type_id, i, struct_expr);
+                    cty = instantiate_one(self.arena, body, prev_proj);
+                }
+                _ => {
+                    return Err(KernelError::InvalidProj {
+                        type_id,
+                        field_idx,
+                        reason: "malformed structure constructor field telescope",
+                    });
+                }
+            }
+        }
+        cty = self.whnf(cty)?;
+        let field_ty = match self.arena.expr_kind(cty) {
+            ExprKind::Pi { binder_type, .. } => binder_type,
+            _ => {
+                return Err(KernelError::InvalidProj {
+                    type_id,
+                    field_idx,
+                    reason: "missing target field binder",
+                });
+            }
+        };
+        if struct_is_prop {
+            let f_sort_ty = self.infer_type(field_ty)?;
+            let f_sort = self.ensure_sort(f_sort_ty)?;
+            if !level::is_zero(self.arena, f_sort) {
+                return Err(KernelError::PropEliminationForbidden {
+                    const_name: self.current_name(),
+                    detail: "cannot project non-Prop field from a Prop structure",
+                });
+            }
+        }
+        Ok(field_ty)
+    }
+
+    // =========================================================================
+    // Definitional Equality (`is_def_eq`)
+    // =========================================================================
+
+    fn is_prop(&mut self, expr: ExprId) -> Result<bool, KernelError> {
+        let ty = self.infer_type(expr)?;
+        let ty_ty = self.infer_type(ty)?;
+        let u = self.ensure_sort(ty_ty)?;
+        Ok(level::is_zero(self.arena, u))
+    }
+
+    pub fn is_def_eq(&mut self, t: ExprId, s: ExprId) -> Result<bool, KernelError> {
+        if t == s {
+            return Ok(true);
+        }
+        let key = if t.0 <= s.0 { (t, s) } else { (s, t) };
+        if let Some(cached) = self.scratch.defeq_cache.get(key) {
+            return Ok(cached != 0);
+        }
+        if self.depth > 512 {
+            return Err(KernelError::RecursionLimit(self.current_name()));
+        }
+        self.depth += 1;
+        let res = self.is_def_eq_core(t, s);
+        self.depth -= 1;
+        let res = res?;
+        self.scratch.defeq_cache.insert(key, res as u8);
+        Ok(res)
+    }
+
+    fn is_def_eq_core(&mut self, t0: ExprId, s0: ExprId) -> Result<bool, KernelError> {
+        let mut t = self.whnf_core(t0)?;
+        let mut s = self.whnf_core(s0)?;
+        if t == s {
+            return Ok(true);
+        }
+
+        let can_be_prop = !matches!(
+            self.arena.expr_node(t).tag,
+            ExprTag::Sort
+                | ExprTag::Pi
+                | ExprTag::LitNatSmall
+                | ExprTag::LitNatBig
+                | ExprTag::LitStr
+        );
+        if can_be_prop && self.is_prop(t)? {
+            let ty_t = self.infer_type(t)?;
+            let ty_s = self.infer_type(s)?;
+            return self.is_def_eq(ty_t, ty_s);
+        }
+
+        let mut pending_couple: Option<(ConstId, ConstId)> = None;
+        let mut unfolded_t_const: Option<ConstId> = None;
+        let mut unfolded_s_const: Option<ConstId> = None;
+
+        loop {
+            if t == s {
+                if let (Some((c1, c2)), Some(ut), Some(us)) =
+                    (pending_couple, unfolded_t_const, unfolded_s_const)
+                {
+                    if ut == c1 && us == c2 {
+                        self.scratch.adaptive.co_unfold.record(c1, c2);
+                    }
+                }
+                return Ok(true);
+            }
+            if self.try_same_head_args(t, s)? {
+                if let (Some((c1, c2)), Some(ut), Some(us)) =
+                    (pending_couple, unfolded_t_const, unfolded_s_const)
+                {
+                    if ut == c1 && us == c2 {
+                        self.scratch.adaptive.co_unfold.record(c1, c2);
+                    }
+                }
+                return Ok(true);
+            }
+            if self.try_string_lit_expansion(t, s)? {
+                return Ok(true);
+            }
+
+            let dt = self.delta_priority(t);
+            let ds = self.delta_priority(s);
+            match (dt, ds) {
+                (None, None) => break,
+                (Some((_, cid_t)), None) => {
+                    if unfolded_t_const.is_none() {
+                        unfolded_t_const = cid_t;
+                    }
+                    t = self.unfold_one(t)?;
+                    t = self.whnf_core(t)?;
+                }
+                (None, Some((_, cid_s))) => {
+                    if unfolded_s_const.is_none() {
+                        unfolded_s_const = cid_s;
+                    }
+                    s = self.unfold_one(s)?;
+                    s = self.whnf_core(s)?;
+                }
+                (Some((pt, cid_t)), Some((ps, cid_s))) => {
+                    let coupled = match (cid_t, cid_s) {
+                        (Some(c1), Some(c2))
+                            if c1 != c2 && self.scratch.adaptive.co_unfold.is_coupled(c1, c2) =>
+                        {
+                            self.scratch.adaptive.metrics.co_unfold_hits += 1;
+                            true
+                        }
+                        _ => false,
+                    };
+                    if coupled {
+                        t = self.unfold_one(t)?;
+                        t = self.whnf_core(t)?;
+                        s = self.unfold_one(s)?;
+                        s = self.whnf_core(s)?;
+                    } else if pt.should_unfold_before(ps) {
+                        if let (Some(c1), Some(c2)) = (cid_t, cid_s) {
+                            if c1 != c2 && pending_couple.is_none() {
+                                pending_couple = Some((c1, c2));
+                            }
+                        }
+                        if unfolded_t_const.is_none() {
+                            unfolded_t_const = cid_t;
+                        }
+                        t = self.unfold_one(t)?;
+                        t = self.whnf_core(t)?;
+                    } else if ps.should_unfold_before(pt) {
+                        if let (Some(c1), Some(c2)) = (cid_t, cid_s) {
+                            if c1 != c2 && pending_couple.is_none() {
+                                pending_couple = Some((c1, c2));
+                            }
+                        }
+                        if unfolded_s_const.is_none() {
+                            unfolded_s_const = cid_s;
+                        }
+                        s = self.unfold_one(s)?;
+                        s = self.whnf_core(s)?;
+                    } else {
+                        if unfolded_t_const.is_none() {
+                            unfolded_t_const = cid_t;
+                        }
+                        if unfolded_s_const.is_none() {
+                            unfolded_s_const = cid_s;
+                        }
+                        t = self.unfold_one(t)?;
+                        t = self.whnf_core(t)?;
+                        s = self.unfold_one(s)?;
+                        s = self.whnf_core(s)?;
+                    }
+                }
+            }
+        }
+
+        let eq = self.is_def_eq_whnf(t, s)?;
+        if eq {
+            if let (Some((c1, c2)), Some(ut), Some(us)) =
+                (pending_couple, unfolded_t_const, unfolded_s_const)
+            {
+                if ut == c1 && us == c2 {
+                    self.scratch.adaptive.co_unfold.record(c1, c2);
+                }
+            }
+        }
+        Ok(eq)
+    }
+
+    #[inline]
+    fn delta_priority(&self, e: ExprId) -> Option<(DeltaPrio, Option<ConstId>)> {
+        let mut head = e;
+        while let ExprKind::App { fn_expr, .. } = self.arena.expr_kind(head) {
+            head = fn_expr;
+        }
+        match self.arena.expr_kind(head) {
+            ExprKind::FVar(fid) => {
+                if matches!(self.lookup_local(fid), Some(LocalDecl { val: Some(_), .. })) {
+                    Some((DeltaPrio::LocalLet, None))
+                } else {
+                    None
+                }
+            }
+            ExprKind::Const { id, .. } => {
+                let m = self.meta.get(id);
+                if (m & CM_KIND_MASK) == CM_KIND_DEF {
+                    Some((DeltaPrio::Def(meta_hints(m)), Some(id)))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn unfold_one(&mut self, e: ExprId) -> Result<ExprId, KernelError> {
+        let (head, args) = unwind_app(self.arena, e);
+        match self.arena.expr_kind(head) {
+            ExprKind::FVar(fid) => {
+                if let Some(LocalDecl { val: Some(v), .. }) = self.lookup_local(fid) {
+                    let mut out = v;
+                    for a in args {
+                        out = self.arena.mk_app(out, a);
+                    }
+                    return Ok(out);
+                }
+                Ok(e)
+            }
+            ExprKind::Const { id, levels } => {
+                let lvls = levels.to_vec();
+                let mut vm = Vm::new(
+                    self.decls,
+                    self.meta,
+                    self.code,
+                    self.wk,
+                    &mut self.scratch.vm_caches,
+                    VmConfig { fuel: self.fuel },
+                );
+                let mut khook = KernelKHook {
+                    decls: self.decls,
+                    meta: self.meta,
+                    code: self.code,
+                    wk: self.wk,
+                    lctx: &mut self.scratch.lctx,
+                    next_fvar: &mut self.scratch.next_fvar,
+                    infer_cache: &mut self.scratch.infer_cache,
+                    defeq_cache: &mut self.scratch.defeq_cache,
+                    adaptive: &mut self.scratch.adaptive,
+                    visible_limit: self.visible_limit,
+                    verified_bitmap: self.verified_bitmap,
+                    allow_forward_unsafe: self.allow_forward_unsafe,
+                    allowed_mutual: self.allowed_mutual,
+                    allow_self_rec: self.allow_self_rec,
+                    fuel: vm.fuel,
+                    depth: self.depth + 1,
+                };
+                let unfolded = vm.unfold_def_step(self.arena, id, &lvls, &args, &mut khook)?;
+                self.fuel = vm.fuel;
+                let s = vm.stats;
+                drop(vm);
+                self.add_vm_stats(s);
+                Ok(unfolded.unwrap_or(e))
+            }
+            _ => Ok(e),
+        }
+    }
+
+    fn try_same_head_args(&mut self, t: ExprId, s: ExprId) -> Result<bool, KernelError> {
+        // Zero-allocation lockstep spine walk: reject arity/head mismatches without any heap Vec!
+        let mut th = t;
+        let mut sh = s;
+        let mut stack_t = [ExprId(0); 16];
+        let mut stack_s = [ExprId(0); 16];
+        let mut arity = 0usize;
+        let mut heap_t: Vec<ExprId> = Vec::new();
+        let mut heap_s: Vec<ExprId> = Vec::new();
+
+        loop {
+            match (self.arena.expr_kind(th), self.arena.expr_kind(sh)) {
+                (
+                    ExprKind::App {
+                        fn_expr: ft,
+                        arg: at,
+                    },
+                    ExprKind::App {
+                        fn_expr: fs,
+                        arg: as_,
+                    },
+                ) => {
+                    if arity < 16 {
+                        stack_t[arity] = at;
+                        stack_s[arity] = as_;
+                    } else {
+                        if arity == 16 {
+                            heap_t.extend_from_slice(&stack_t);
+                            heap_s.extend_from_slice(&stack_s);
+                        }
+                        heap_t.push(at);
+                        heap_s.push(as_);
+                    }
+                    arity += 1;
+                    th = ft;
+                    sh = fs;
+                }
+                (ExprKind::App { .. }, _) | (_, ExprKind::App { .. }) => return Ok(false),
+                _ => break,
+            }
+        }
+
+        let heads_eq = match (self.arena.expr_kind(th), self.arena.expr_kind(sh)) {
+            (
+                ExprKind::Const {
+                    id: c1,
+                    levels: l1,
+                },
+                ExprKind::Const {
+                    id: c2,
+                    levels: l2,
+                },
+            ) if c1 == c2 && l1.len() == l2.len() => {
+                let n = l1.len();
+                if n == 0 {
+                    true
+                } else if n <= 8 {
+                    let mut b1 = [LevelId(0); 8];
+                    let mut b2 = [LevelId(0); 8];
+                    b1[..n].copy_from_slice(l1);
+                    b2[..n].copy_from_slice(l2);
+                    b1[..n]
+                        .iter()
+                        .zip(b2[..n].iter())
+                        .all(|(&a, &b)| level::is_equiv(self.arena, a, b))
+                } else {
+                    let v1 = l1.to_vec();
+                    let v2 = l2.to_vec();
+                    v1.iter()
+                        .zip(v2.iter())
+                        .all(|(&a, &b)| level::is_equiv(self.arena, a, b))
+                }
+            }
+            (ExprKind::FVar(a), ExprKind::FVar(b)) if a == b => true,
+            _ => false,
+        };
+        if !heads_eq {
+            return Ok(false);
+        }
+        if arity <= 16 {
+            for i in (0..arity).rev() {
+                if !self.is_def_eq(stack_t[i], stack_s[i])? {
+                    return Ok(false);
+                }
+            }
+        } else {
+            for i in (0..heap_t.len()).rev() {
+                if !self.is_def_eq(heap_t[i], heap_s[i])? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    fn is_def_eq_whnf(&mut self, t: ExprId, s: ExprId) -> Result<bool, KernelError> {
+        if t == s {
+            return Ok(true);
+        }
+
+        if let Some(eq) = self.try_def_eq_nat_lit(t, s)? {
+            return Ok(eq);
+        }
+
+        let structural = match (self.arena.expr_kind(t), self.arena.expr_kind(s)) {
+            (ExprKind::Sort(u), ExprKind::Sort(v)) => level::is_equiv(self.arena, u, v),
+            (ExprKind::FVar(a), ExprKind::FVar(b)) => a == b,
+            (ExprKind::LitNatSmall(a), ExprKind::LitNatSmall(b)) => a == b,
+            (ExprKind::LitNatBig(a), ExprKind::LitNatBig(b)) => {
+                self.arena.get_bignat(a) == self.arena.get_bignat(b)
+            }
+            (ExprKind::LitStr(a), ExprKind::LitStr(b)) => a == b,
+            (
+                ExprKind::Const {
+                    id: c1,
+                    levels: l1,
+                },
+                ExprKind::Const {
+                    id: c2,
+                    levels: l2,
+                },
+            ) => {
+                if c1 != c2 || l1.len() != l2.len() {
+                    false
+                } else {
+                    let v1 = l1.to_vec();
+                    let v2 = l2.to_vec();
+                    v1.iter()
+                        .zip(v2.iter())
+                        .all(|(&a, &b)| level::is_equiv(self.arena, a, b))
+                }
+            }
+            (
+                ExprKind::Proj {
+                    type_id: t1,
+                    field_idx: i1,
+                    struct_expr: s1,
+                },
+                ExprKind::Proj {
+                    type_id: t2,
+                    field_idx: i2,
+                    struct_expr: s2,
+                },
+            ) => t1 == t2 && i1 == i2 && self.is_def_eq(s1, s2)?,
+
+            (
+                ExprKind::Pi {
+                    binder_type: d1,
+                    body: b1,
+                    ..
+                },
+                ExprKind::Pi {
+                    binder_type: d2,
+                    body: b2,
+                    ..
+                },
+            ) => {
+                if !self.is_def_eq(d1, d2)? {
+                    return Ok(false);
+                }
+                let saved = self.lctx_len();
+                let fv = self.push_local(d1, None);
+                let ob1 = instantiate_one(self.arena, b1, fv);
+                let ob2 = instantiate_one(self.arena, b2, fv);
+                let ok = self.is_def_eq(ob1, ob2)?;
+                self.truncate_lctx(saved);
+                return Ok(ok);
+            }
+
+            (
+                ExprKind::Lam {
+                    binder_type: d1,
+                    body: b1,
+                    ..
+                },
+                ExprKind::Lam { body: b2, .. },
+            ) => {
+                let saved = self.lctx_len();
+                let fv = self.push_local(d1, None);
+                let ob1 = instantiate_one(self.arena, b1, fv);
+                let ob2 = instantiate_one(self.arena, b2, fv);
+                let ok = self.is_def_eq(ob1, ob2)?;
+                self.truncate_lctx(saved);
+                return Ok(ok);
+            }
+
+            (
+                ExprKind::Lam {
+                    binder_type: d,
+                    body: b,
+                    ..
+                },
+                _,
+            ) => {
+                let saved = self.lctx_len();
+                let fv = self.push_local(d, None);
+                let ob = instantiate_one(self.arena, b, fv);
+                let s_app = self.arena.mk_app(s, fv);
+                let ok = self.is_def_eq(ob, s_app)?;
+                self.truncate_lctx(saved);
+                return Ok(ok);
+            }
+            (
+                _,
+                ExprKind::Lam {
+                    binder_type: d,
+                    body: b,
+                    ..
+                },
+            ) => {
+                let saved = self.lctx_len();
+                let fv = self.push_local(d, None);
+                let ob = instantiate_one(self.arena, b, fv);
+                let t_app = self.arena.mk_app(t, fv);
+                let ok = self.is_def_eq(t_app, ob)?;
+                self.truncate_lctx(saved);
+                return Ok(ok);
+            }
+
+            _ => {
+                if self.arena.expr_node(t).tag == ExprTag::App
+                    && self.arena.expr_node(s).tag == ExprTag::App
+                {
+                    let (th, ta) = unwind_app(self.arena, t);
+                    let (sh, sa) = unwind_app(self.arena, s);
+                    if ta.len() == sa.len() && self.is_def_eq_whnf(th, sh)? {
+                        let mut all_ok = true;
+                        for (&a, &b) in ta.iter().zip(sa.iter()) {
+                            if !self.is_def_eq(a, b)? {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        if all_ok {
+                            return Ok(true);
+                        }
+                    }
+                }
+                false
+            }
+        };
+        if structural {
+            return Ok(true);
+        }
+        // Unit-like & single-ctor structure eta applies even to 0-arg `Const`s (`Unit.unit = x`)!
+        if self.try_struct_eta(t, s)? || self.try_struct_eta(s, t)? {
+            return Ok(true);
+        }
+        // String literal vs `String.ofList` or `String` constructor (Lean 4 `try_string_lit_expansion`).
+        if self.try_string_lit_expansion(t, s)? {
+            return Ok(true);
+        }
+        // Unit-like structure defeq (`t ≡ s` for two arbitrary terms of a 0-field structure).
+        if self.try_unit_like(t, s)? {
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Mirrors Lean 4 `try_string_lit_expansion` (`ExprDefEq.lean` / kernel `is_def_eq_core`):
+    /// expands a string literal `LitStr` via `String.ofList` when compared against either
+    /// `String.ofList ...` or a constructor application of `String` (never expanding two literals
+    /// against each other).
+    fn try_string_lit_expansion(&mut self, t: ExprId, s: ExprId) -> Result<bool, KernelError> {
+        let Some(of_list_id) = self.wk.string_of_list else {
+            return Ok(false);
+        };
+        let (lit_sid, other) = match (self.arena.expr_kind(t), self.arena.expr_kind(s)) {
+            (ExprKind::LitStr(_), ExprKind::LitStr(_)) => return Ok(false),
+            (ExprKind::LitStr(sid), _) => (sid, s),
+            (_, ExprKind::LitStr(sid)) => (sid, t),
+            _ => return Ok(false),
+        };
+        let mut head = other;
+        while let ExprKind::App { fn_expr, .. } = self.arena.expr_kind(head) {
+            head = fn_expr;
+        }
+        let matches_target = match self.arena.expr_kind(head) {
+            ExprKind::Const { id, .. } if id == of_list_id => true,
+            ExprKind::Const { id, .. } => {
+                matches!(self.get_decl(id), Some(ConstantInfo::Ctor(cv)) if Some(cv.induct) == self.wk.string)
+            }
+            _ => false,
+        };
+        if !matches_target {
+            return Ok(false);
+        }
+        if let Some(expanded) = lbc_vm::string_lit_to_ctor(
+            self.arena,
+            self.wk,
+            lit_sid,
+            &mut self.scratch.vm_caches.str_char_buf,
+        ) {
+            return self.is_def_eq(expanded, other);
+        }
+        Ok(false)
+    }
+
+    fn try_def_eq_nat_lit(&mut self, t: ExprId, s: ExprId) -> Result<Option<bool>, KernelError> {
+        let lit_t = self.as_nat_lit(t);
+        let lit_s = self.as_nat_lit(s);
+        match (lit_t, lit_s) {
+            (Some(a), Some(b)) => Ok(Some(a == b)),
+            (Some(n), None) => Ok(Some(self.def_eq_nat_vs_expr(n, s)?)),
+            (None, Some(n)) => Ok(Some(self.def_eq_nat_vs_expr(n, t)?)),
+            (None, None) => Ok(None),
+        }
+    }
+
+    fn as_nat_lit(&self, e: ExprId) -> Option<BigNat> {
+        match self.arena.expr_kind(e) {
+            ExprKind::LitNatSmall(v) => Some(BigNat::from_u64(v)),
+            ExprKind::LitNatBig(b) => Some(self.arena.get_bignat(b).clone()),
+            _ => None,
+        }
+    }
+
+    fn def_eq_nat_vs_expr(&mut self, n: BigNat, other: ExprId) -> Result<bool, KernelError> {
+        if n.is_zero() {
+            if let Some(z) = self.wk.nat_zero {
+                let z_expr = self.arena.mk_const(z, &[]);
+                return Ok(other == z_expr);
+            }
+            return Ok(false);
+        }
+        if let (Some(succ_id), ExprKind::App { fn_expr, arg }) =
+            (self.wk.nat_succ, self.arena.expr_kind(other))
+        {
+            if let ExprKind::Const { id, .. } = self.arena.expr_kind(fn_expr) {
+                if id == succ_id {
+                    let pred_expr = self.arena.mk_lit_nat(n.pred());
+                    return self.is_def_eq(pred_expr, arg);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    fn try_struct_eta(&mut self, ctor_side: ExprId, other: ExprId) -> Result<bool, KernelError> {
+        // Zero-allocation fast head probe before unwinding arguments!
+        let mut head = ctor_side;
+        let mut argc = 0usize;
+        while let ExprKind::App { fn_expr, .. } = self.arena.expr_kind(head) {
+            head = fn_expr;
+            argc += 1;
+        }
+        let ExprKind::Const { id: ctor_id, .. } = self.arena.expr_kind(head) else {
+            return Ok(false);
+        };
+        let Some(ConstantInfo::Ctor(cval)) = self.get_decl(ctor_id) else {
+            return Ok(false);
+        };
+        if (self.meta.get(cval.induct) & CM_IS_STRUCT_IND) == 0 {
+            return Ok(false);
+        }
+        if argc != (cval.num_params + cval.num_fields) as usize {
+            return Ok(false);
+        }
+        let (_, args) = unwind_app(self.arena, ctor_side);
+        let ty1 = self.infer_type(ctor_side)?;
+        let ty2 = self.infer_type(other)?;
+        if !self.is_def_eq(ty1, ty2)? {
+            return Ok(false);
+        }
+        for i in 0..cval.num_fields {
+            let field_val = args[(cval.num_params + i) as usize];
+            let proj = self.arena.mk_proj(cval.induct, i, other);
+            if !self.is_def_eq(field_val, proj)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    /// Mirrors Lean 4 `type_checker::is_def_eq_unit_like`:
+    /// Two arbitrary terms `t` and `s` whose types are definitionally equal to the same
+    /// structure-like inductive (`!is_rec`, 1 constructor, 0 indices) with `num_fields == 0`
+    /// (e.g., `PUnit.{u}`, `Unit`) are definitionally equal even when neither side is a ctor.
+    fn try_unit_like(&mut self, t: ExprId, s: ExprId) -> Result<bool, KernelError> {
+        let t_ty = self.infer_type(t)?;
+        let t_ty = self.whnf(t_ty)?;
+        let mut head = t_ty;
+        while let ExprKind::App { fn_expr, .. } = self.arena.expr_kind(head) {
+            head = fn_expr;
+        }
+        let ExprKind::Const { id, .. } = self.arena.expr_kind(head) else {
+            return Ok(false);
+        };
+        if (self.meta.get(id) & CM_IS_STRUCT_IND) == 0 {
+            return Ok(false);
+        }
+        let Some(ConstantInfo::Induct(ival)) = self.get_decl(id) else {
+            return Ok(false);
+        };
+        let Some(&ctor_id) = ival.ctors.first() else {
+            return Ok(false);
+        };
+        let Some(ConstantInfo::Ctor(cval)) = self.get_decl(ctor_id) else {
+            return Ok(false);
+        };
+        if cval.num_fields != 0 {
+            return Ok(false);
+        }
+        let s_ty = self.infer_type(s)?;
+        self.is_def_eq(t_ty, s_ty)
+    }
+
+    fn check_level_bounds(arena: &Arena, l: LevelId, max_lp: usize) -> bool {
+        match arena.levels[l.0 as usize] {
+            LevelNode::Zero => true,
+            LevelNode::Param(p) => (p as usize) < max_lp,
+            LevelNode::ParamName(_) => false,
+            LevelNode::Succ(u) => Self::check_level_bounds(arena, u, max_lp),
+            LevelNode::Max(u, v) | LevelNode::IMax(u, v) => {
+                Self::check_level_bounds(arena, u, max_lp)
+                    && Self::check_level_bounds(arena, v, max_lp)
+            }
+        }
+    }
+
+    /// 1-cycle fast-path input well-formedness check: rejects top-level FVars, loose BVars,
+    /// and out-of-bounds/unbound universe level parameters.
+    fn check_input_expr_wf(
+        &mut self,
+        const_id: ConstId,
+        root: ExprId,
+        max_lp: usize,
+    ) -> Result<(), KernelError> {
+        let node = self.arena.expr_node(root);
+        if node.has_fvar() {
+            return Err(KernelError::FreeVarInInput(const_id));
+        }
+        if node.has_loose_bvars() {
+            return Err(KernelError::LooseBVarInInput(const_id));
+        }
+        if !node.has_level_param() {
+            return Ok(());
+        }
+        self.scratch.wf_seen.clear();
+        self.scratch.wf_stack.clear();
+        self.scratch.wf_stack.push(root);
+        while let Some(e) = self.scratch.wf_stack.pop() {
+            if !self.arena.expr_node(e).has_level_param() || !self.scratch.wf_seen.insert(e) {
+                continue;
+            }
+            match self.arena.expr_kind(e) {
+                ExprKind::Sort(u) => {
+                    if !Self::check_level_bounds(self.arena, u, max_lp) {
+                        return Err(KernelError::UnboundLevelParam(const_id));
+                    }
+                }
+                ExprKind::Const { levels, .. } => {
+                    for &l in levels {
+                        if !Self::check_level_bounds(self.arena, l, max_lp) {
+                            return Err(KernelError::UnboundLevelParam(const_id));
+                        }
+                    }
+                }
+                ExprKind::App { fn_expr, arg } => {
+                    self.scratch.wf_stack.push(fn_expr);
+                    self.scratch.wf_stack.push(arg);
+                }
+                ExprKind::Lam {
+                    binder_type, body, ..
+                }
+                | ExprKind::Pi {
+                    binder_type, body, ..
+                } => {
+                    self.scratch.wf_stack.push(binder_type);
+                    self.scratch.wf_stack.push(body);
+                }
+                ExprKind::Let { ty, val, body, .. } => {
+                    self.scratch.wf_stack.push(ty);
+                    self.scratch.wf_stack.push(val);
+                    self.scratch.wf_stack.push(body);
+                }
+                ExprKind::Proj { struct_expr, .. } => {
+                    self.scratch.wf_stack.push(struct_expr);
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_quot(&mut self, v: &QuotVal) -> Result<(), KernelError> {
+        let expected_lp = match v.kind {
+            QuotKind::Type | QuotKind::Ctor | QuotKind::Ind => 1,
+            QuotKind::Lift => 2,
+        };
+        if v.header.level_params.len() != expected_lp {
+            return Err(KernelError::InvalidQuot {
+                name: self.current_name(),
+                reason: "unexpected universe parameter count on Quot constant",
+            });
+        }
+        let u = self.arena.lvl_param(0);
+        let prop = self.arena.mk_sort(self.arena.lvl_zero());
+        let su = self.arena.mk_sort(u);
+        let b0 = self.arena.mk_bvar(0);
+        let b1 = self.arena.mk_bvar(1);
+        let b2 = self.arena.mk_bvar(2);
+        let b3 = self.arena.mk_bvar(3);
+        let b4 = self.arena.mk_bvar(4);
+        let n0 = NameId(0);
+        let bi_imp = BinderInfo::Implicit;
+        let bi_def = BinderInfo::Default;
+
+        // α → α → Prop (under binder α : Sort u)
+        let rel_ty = {
+            let inner = self.arena.mk_pi(n0, b1, prop, bi_def);
+            self.arena.mk_pi(n0, b0, inner, bi_def)
+        };
+
+        let expected = match v.kind {
+            QuotKind::Type => {
+                // {α : Sort u} → (α → α → Prop) → Sort u
+                let p1 = self.arena.mk_pi(n0, rel_ty, su, bi_def);
+                self.arena.mk_pi(n0, su, p1, bi_imp)
+            }
+            QuotKind::Ctor => {
+                // {α : Sort u} → (r : α → α → Prop) → α → Quot.{u} α r
+                let Some(quot_id) = self.wk.quot else {
+                    return Err(KernelError::InvalidQuot {
+                        name: self.current_name(),
+                        reason: "Quot.mk declared before Quot",
+                    });
+                };
+                if !self.is_const_visible(quot_id) {
+                    return Err(KernelError::ForwardOrSelfRef {
+                        decl: v.header.id,
+                        target: quot_id,
+                    });
+                }
+                let q = self.arena.mk_const(quot_id, &[u]);
+                let q_a = self.arena.mk_app(q, b2);
+                let q_a_r = self.arena.mk_app(q_a, b1);
+                let p2 = self.arena.mk_pi(n0, b1, q_a_r, bi_def);
+                let p1 = self.arena.mk_pi(n0, rel_ty, p2, bi_def);
+                self.arena.mk_pi(n0, su, p1, bi_imp)
+            }
+            QuotKind::Lift => {
+                // {α : Sort u} → {r : α → α → Prop} → {β : Sort v} → (f : α → β) →
+                //   (∀ (a b : α), r a b → Eq.{v} β (f a) (f b)) → Quot.{u} α r → β
+                let (Some(quot_id), Some(eq_id)) = (self.wk.quot, self.wk.eq) else {
+                    return Err(KernelError::InvalidQuot {
+                        name: self.current_name(),
+                        reason: "Quot.lift requires prior Quot and Eq",
+                    });
+                };
+                if !self.is_const_visible(quot_id) {
+                    return Err(KernelError::ForwardOrSelfRef {
+                        decl: v.header.id,
+                        target: quot_id,
+                    });
+                }
+                if !self.is_const_visible(eq_id) {
+                    return Err(KernelError::ForwardOrSelfRef {
+                        decl: v.header.id,
+                        target: eq_id,
+                    });
+                }
+                let lv = self.arena.lvl_param(1);
+                let sv = self.arena.mk_sort(lv);
+                let b5 = self.arena.mk_bvar(5);
+                // Under α=b2, r=b1, β=b0: f : α → β
+                let f_ty = self.arena.mk_pi(n0, b2, b1, bi_def);
+                // Under α=b3, r=b2, β=b1, f=b0:
+                //   ∀ (a : α=b3) (b : α=b4) (_ : r=b4 a=b1 b=b0), Eq.{v} β=b4 (f=b3 a=b2) (f=b3 b=b1)
+                let eq_c = self.arena.mk_const(eq_id, &[lv]);
+                let fa = self.arena.mk_app(b3, b2);
+                let fb = self.arena.mk_app(b3, b1);
+                let eq_b = self.arena.mk_app(eq_c, b4);
+                let eq_b_fa = self.arena.mk_app(eq_b, fa);
+                let eq_b_fa_fb = self.arena.mk_app(eq_b_fa, fb);
+                let r_a = self.arena.mk_app(b4, b1);
+                let r_a_b = self.arena.mk_app(r_a, b0);
+                let h_inner1 = self.arena.mk_pi(n0, r_a_b, eq_b_fa_fb, bi_def);
+                let h_inner2 = self.arena.mk_pi(n0, b4, h_inner1, bi_def);
+                let h_ty = self.arena.mk_pi(n0, b3, h_inner2, bi_def);
+                // Under α=b4, r=b3, β=b2, f=b1, h=b0: Quot.{u} α r → β (shifted by 1 -> b3)
+                let q = self.arena.mk_const(quot_id, &[u]);
+                let q_a = self.arena.mk_app(q, b4);
+                let q_a_r = self.arena.mk_app(q_a, b3);
+                let _ = b5;
+                let p5 = self.arena.mk_pi(n0, q_a_r, b3, bi_def);
+                let p4 = self.arena.mk_pi(n0, h_ty, p5, bi_def);
+                let p3 = self.arena.mk_pi(n0, f_ty, p4, bi_def);
+                let p2 = self.arena.mk_pi(n0, sv, p3, bi_imp);
+                let p1 = self.arena.mk_pi(n0, rel_ty, p2, bi_imp);
+                self.arena.mk_pi(n0, su, p1, bi_imp)
+            }
+            QuotKind::Ind => {
+                // {α : Sort u} → {r : α → α → Prop} → {β : Quot.{u} α r → Prop} →
+                //   (∀ (a : α), β (Quot.mk.{u} α r a)) → ∀ (q : Quot.{u} α r), β q
+                let (Some(quot_id), Some(qmk_id)) = (self.wk.quot, self.wk.quot_mk) else {
+                    return Err(KernelError::InvalidQuot {
+                        name: self.current_name(),
+                        reason: "Quot.ind requires prior Quot and Quot.mk",
+                    });
+                };
+                if !self.is_const_visible(quot_id) {
+                    return Err(KernelError::ForwardOrSelfRef {
+                        decl: v.header.id,
+                        target: quot_id,
+                    });
+                }
+                if !self.is_const_visible(qmk_id) {
+                    return Err(KernelError::ForwardOrSelfRef {
+                        decl: v.header.id,
+                        target: qmk_id,
+                    });
+                }
+                let q = self.arena.mk_const(quot_id, &[u]);
+                // Under α=b1, r=b0: β : Quot.{u} α r → Prop
+                let q_a1 = self.arena.mk_app(q, b1);
+                let q_a1_r = self.arena.mk_app(q_a1, b0);
+                let beta_ty = self.arena.mk_pi(n0, q_a1_r, prop, bi_def);
+                // Under α=b2, r=b1, β=b0: ∀ (a : α=b2), β=b1 (Quot.mk.{u} α=b3 r=b2 a=b0)
+                let qmk = self.arena.mk_const(qmk_id, &[u]);
+                let qmk_a = self.arena.mk_app(qmk, b3);
+                let qmk_a_r = self.arena.mk_app(qmk_a, b2);
+                let qmk_a_r_a = self.arena.mk_app(qmk_a_r, b0);
+                let beta_qmk = self.arena.mk_app(b1, qmk_a_r_a);
+                let h_ty = self.arena.mk_pi(n0, b2, beta_qmk, bi_def);
+                // Under α=b3, r=b2, β=b1, h=b0: ∀ (q : Quot.{u} α=b3 r=b2), β=b2 q=b0
+                let q_a3 = self.arena.mk_app(q, b3);
+                let q_a3_r = self.arena.mk_app(q_a3, b2);
+                let beta_q = self.arena.mk_app(b2, b0);
+                let p4 = self.arena.mk_pi(n0, q_a3_r, beta_q, bi_def);
+                let p3 = self.arena.mk_pi(n0, h_ty, p4, bi_def);
+                let p2 = self.arena.mk_pi(n0, beta_ty, p3, bi_imp);
+                let p1 = self.arena.mk_pi(n0, rel_ty, p2, bi_imp);
+                self.arena.mk_pi(n0, su, p1, bi_imp)
+            }
+        };
+
+        if !self.is_def_eq(v.header.ty, expected)? {
+            return Err(KernelError::InvalidQuot {
+                name: self.current_name(),
+                reason: "Quot constant type does not match canonical Lean 4 quotient type",
+            });
+        }
+        Ok(())
+    }
+
+    // =========================================================================
+    // Declaration Verification (Zero Hot-Path Allocations)
+    // =========================================================================
+
+    pub fn verify_decl(
+        &mut self,
+        decl: &'a ConstantInfo,
+        idx: usize,
+        opts: VerifyOptions,
+    ) -> Result<(), KernelError> {
+        let h = decl.header();
+        if h.id.0 as usize != idx {
+            return Err(KernelError::UnknownConst(h.id));
+        }
+
+        // Duplicate universe level parameter check (slice scan — typically 0..4 params, zero alloc!).
+        let lps = &h.level_params;
+        for i in 0..lps.len() {
+            for j in (i + 1)..lps.len() {
+                if lps[i] == lps[j] {
+                    return Err(KernelError::DuplicateLevelParam(h.id));
+                }
+            }
+        }
+
+        self.scratch.reset_for_decl();
+        self.current_const_id = h.id;
+        self.current_name_id = h.name;
+        self.current_is_safe = opts.check_unsafe && !decl.is_unsafe();
+        self.allow_forward_unsafe = decl.is_unsafe();
+        self.visible_limit = idx;
+        self.allowed_mutual = None;
+        self.allow_self_rec = None;
+        self.fuel = opts.fuel_per_decl;
+        self.depth = 0;
+
+        // Input well-formedness: reject top-level FVars, loose BVars, and unbound Level::Param(i).
+        self.check_input_expr_wf(h.id, h.ty, lps.len())?;
+
+        match decl {
+            ConstantInfo::Axiom(v) => {
+                self.ensure_sort_type(v.header.ty)?;
+            }
+            ConstantInfo::Def(v) => {
+                self.check_input_expr_wf(h.id, v.value, lps.len())?;
+                self.ensure_sort_type(v.header.ty)?;
+                // Both `Unsafe` and `Partial` (`._unsafe_rec`) are quarantined via `is_unsafe() == true`
+                // so NO safe declaration can ever depend on them.
+                self.current_is_safe = opts.check_unsafe && v.safety == DefinitionSafety::Safe;
+                self.allow_forward_unsafe = v.safety != DefinitionSafety::Safe;
+                let val_ty = self.infer_type(v.value)?;
+                if !self.is_def_eq(val_ty, v.header.ty)? {
+                    return Err(KernelError::TypeMismatch {
+                        const_name: self.current_name(),
+                        expected: v.header.ty,
+                        actual: val_ty,
+                    });
+                }
+            }
+            ConstantInfo::Thm(v) => {
+                self.check_input_expr_wf(h.id, v.value, lps.len())?;
+                let s = self.ensure_sort_type(v.header.ty)?;
+                if !level::is_zero(self.arena, s) {
+                    return Err(KernelError::TypeMismatch {
+                        const_name: self.current_name(),
+                        expected: self.arena.mk_sort(LevelId(0)),
+                        actual: self.arena.mk_sort(s),
+                    });
+                }
+                let val_ty = self.infer_type(v.value)?;
+                if !self.is_def_eq(val_ty, v.header.ty)? {
+                    return Err(KernelError::TypeMismatch {
+                        const_name: self.current_name(),
+                        expected: v.header.ty,
+                        actual: val_ty,
+                    });
+                }
+            }
+            ConstantInfo::Opaque(v) => {
+                self.check_input_expr_wf(h.id, v.value, lps.len())?;
+                self.ensure_sort_type(v.header.ty)?;
+                let val_ty = self.infer_type(v.value)?;
+                if !self.is_def_eq(val_ty, v.header.ty)? {
+                    return Err(KernelError::TypeMismatch {
+                        const_name: self.current_name(),
+                        expected: v.header.ty,
+                        actual: val_ty,
+                    });
+                }
+            }
+            ConstantInfo::Quot(v) => {
+                self.ensure_sort_type(v.header.ty)?;
+                self.verify_quot(v)?;
+            }
+            ConstantInfo::Induct(v) => {
+                inductive::verify_inductive(self, v)?;
+            }
+            ConstantInfo::Ctor(v) => {
+                let Some(ConstantInfo::Induct(ind)) = self.get_decl(v.induct) else {
+                    return Err(KernelError::InvalidConstructor {
+                        name: self.current_name(),
+                        reason: "constructor does not belong to an InductiveVal",
+                    });
+                };
+                if !self.is_const_visible(v.induct) {
+                    return Err(KernelError::ForwardOrSelfRef {
+                        decl: v.header.id,
+                        target: v.induct,
+                    });
+                }
+                if ind.ctors.get(v.cidx as usize) != Some(&v.header.id) {
+                    return Err(KernelError::InvalidConstructor {
+                        name: self.current_name(),
+                        reason: "orphan constructor not listed at cidx in parent inductive",
+                    });
+                }
+                if v.num_params != ind.num_params
+                    || v.header.level_params.len() != ind.header.level_params.len()
+                {
+                    return Err(KernelError::InvalidConstructor {
+                        name: self.current_name(),
+                        reason: "constructor params or level params disagree with parent inductive",
+                    });
+                }
+                self.allowed_mutual = Some(&ind.all);
+                self.ensure_sort_type(v.header.ty)?;
+                self.allowed_mutual = None;
+            }
+            ConstantInfo::Rec(v) => {
+                for rule in &v.rules {
+                    self.check_input_expr_wf(h.id, rule.rhs, lps.len())?;
+                }
+                inductive::verify_recursor(self, v)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[derive(Copy, Clone, Debug)]
+enum DeltaPrio {
+    LocalLet,
+    Def(ReducibilityHints),
+}
+
+impl DeltaPrio {
+    #[inline]
+    fn should_unfold_before(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::LocalLet, Self::LocalLet) => false,
+            (Self::LocalLet, _) => true,
+            (_, Self::LocalLet) => false,
+            (Self::Def(a), Self::Def(b)) => a.should_unfold_before(b),
+        }
+    }
+}
+
+/// Verify a single declaration incrementally in-place inside `ScratchArena` **without**
+/// running apoptosis or adaptive horizon melting yet.
+///
+/// Callers may run pre-apoptosis analysis (e.g. axiom taint, unused-hypothesis detection,
+/// dependency-cone extraction) on the still-live `ScratchArena` proof body before calling
+/// [`finish_decl`].
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn verify_decl_in_scratch(
+    arena: &mut Arena,
+    decls: &[ConstantInfo],
+    meta: &ConstMetaTable,
+    code: &[u32],
+    wk: &WellKnown,
+    scratch: &mut KernelScratch,
+    verified_bitmap: Option<&[u64]>,
+    idx: usize,
+    opts: VerifyOptions,
+) -> Result<(), KernelError> {
+    let decl = &decls[idx];
+    let prev_scratch = arena.enter_scratch();
+    let res = {
+        let mut tc = TypeChecker::new(arena, decls, meta, code, wk, scratch, opts);
+        tc.verified_bitmap = verified_bitmap;
+        match tc.verify_decl(decl, idx, opts) {
+            Ok(()) => Ok(()),
+            Err(mut err) => {
+                if let KernelError::Vm { const_name, .. } = &mut err {
+                    if const_name.is_empty() {
+                        *const_name = tc.arena.format_name(decl.header().name);
+                    }
+                }
+                Err(err)
+            }
+        }
+    };
+    arena.set_scratch_mode(prev_scratch);
+    res
+}
+
+/// Execute O(1) **Apoptosis** on `ScratchArena` and run the 64-byte adaptive **Horizon Melting**
+/// controller after verifying (and optionally analyzing) a declaration.
+#[inline]
+pub fn finish_decl(arena: &mut Arena, scratch: &mut KernelScratch) {
+    let pruned = arena.apoptosis();
+    scratch.adaptive.metrics.exprs_pruned += pruned as u64;
+    scratch.adaptive.sync_and_maybe_melt(&mut scratch.vm_caches);
+}
+
+/// Verify a single declaration incrementally in-place inside `ScratchArena`, then execute
+/// O(1) **Apoptosis** + adaptive **Horizon Melting** so transient verification nodes never
+/// pollute `PermArena`.
+///
+/// When `verified_bitmap` is `Some(bm)`, only already-verified constants in `bm` (plus valid
+/// mutual inductive families) are visible; when `None`, strict prefix `0..idx` applies.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn verify_decl_with_bitmap(
+    arena: &mut Arena,
+    decls: &[ConstantInfo],
+    meta: &ConstMetaTable,
+    code: &[u32],
+    wk: &WellKnown,
+    scratch: &mut KernelScratch,
+    verified_bitmap: Option<&[u64]>,
+    idx: usize,
+    opts: VerifyOptions,
+) -> Result<(), KernelError> {
+    let res = verify_decl_in_scratch(
+        arena,
+        decls,
+        meta,
+        code,
+        wk,
+        scratch,
+        verified_bitmap,
+        idx,
+        opts,
+    );
+    finish_decl(arena, scratch);
+    res
+}
+
+/// Convenience wrapper for prefix-ordered streaming verification (`0..idx` visible).
+#[allow(clippy::too_many_arguments)]
+#[inline]
+pub fn verify_decl_streaming(
+    arena: &mut Arena,
+    decls: &[ConstantInfo],
+    meta: &ConstMetaTable,
+    code: &[u32],
+    wk: &WellKnown,
+    scratch: &mut KernelScratch,
+    idx: usize,
+    opts: VerifyOptions,
+) -> Result<(), KernelError> {
+    verify_decl_with_bitmap(arena, decls, meta, code, wk, scratch, None, idx, opts)
+}
+
+/// Verify an arbitrary-order slice of declarations in demand-driven topological order:
+/// guarantees EVERY non-unsafe, non-inductive-family dependency is verified BEFORE any
+/// dependent, and immediately rejects self-references and dependency cycles (`ForwardOrSelfRef`).
+#[allow(clippy::too_many_arguments)]
+pub fn verify_all_topological<F: FnMut(&Arena, usize)>(
+    arena: &mut Arena,
+    decls: &[ConstantInfo],
+    meta: &ConstMetaTable,
+    code: &[u32],
+    wk: &WellKnown,
+    scratch: &mut KernelScratch,
+    opts: VerifyOptions,
+    mut on_verified: F,
+) -> Result<usize, KernelError> {
+    let n = decls.len();
+    let mut state: Vec<u8> = alloc::vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = verified
+    let mut verified_bits: Vec<u64> = alloc::vec![0u64; (n + 63) / 64 + 1];
+    let mut stack: Vec<usize> = Vec::with_capacity(64);
+    let mut count = 0usize;
+
+    for root in 0..n {
+        if state[root] == 2 {
+            continue;
+        }
+        stack.push(root);
+        while let Some(&cur) = stack.last() {
+            if state[cur] == 2 {
+                stack.pop();
+                continue;
+            }
+            state[cur] = 1;
+            match verify_decl_with_bitmap(
+                arena,
+                decls,
+                meta,
+                code,
+                wk,
+                scratch,
+                Some(&verified_bits),
+                cur,
+                opts,
+            ) {
+                Ok(()) => {
+                    state[cur] = 2;
+                    verified_bits[cur >> 6] |= 1u64 << (cur & 63);
+                    on_verified(arena, cur);
+                    count += 1;
+                    stack.pop();
+                }
+                Err(KernelError::ForwardOrSelfRef { target, .. }) => {
+                    let tidx = target.0 as usize;
+                    if tidx < n && state[tidx] == 0 {
+                        stack.push(tidx);
+                    } else {
+                        return Err(KernelError::ForwardOrSelfRef {
+                            decl: ConstId(cur as u32),
+                            target,
+                        });
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(count)
+}
+
+/// Verifies every declaration in a `.lbc` bundle in-place (zero `decls.clone()`!) using
+/// TCB-recompiled bytecode (ignoring untrusted `.lbc` code sections), topological cycle
+/// enforcement, `ScratchArena` apoptosis, and `ConstMetaTable` Holland-schema dispatch.
+pub fn verify_bundle(
+    bundle: &mut Bundle,
+    opts: VerifyOptions,
+) -> Result<VerifyReport, KernelError> {
+    // Recompile bytecode inside the TCB from verified Def/Rec expression terms!
+    bundle.code = recompile_trusted_bytecode(&bundle.arena, &mut bundle.decls);
+    let (wk, meta) = WellKnown::resolve_with_meta(&bundle.arena, &bundle.decls);
+    let mut scratch = KernelScratch::new();
+    let mut report = VerifyReport::default();
+
+    let decls = &bundle.decls;
+    let verified = verify_all_topological(
+        &mut bundle.arena,
+        decls,
+        &meta,
+        &bundle.code,
+        &wk,
+        &mut scratch,
+        opts,
+        |arena, i| {
+            if let ConstantInfo::Axiom(ax) = &decls[i] {
+                report.axioms_used.push(arena.format_name(ax.header.name));
+            }
+        },
+    )?;
+    report.decls_verified = verified;
+    report.vm_stats = scratch.vm_stats;
+    report.adaptive_metrics = scratch.adaptive.metrics;
+    Ok(report)
+}

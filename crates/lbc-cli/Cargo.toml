@@ -1,0 +1,16 @@
+[package]
+name = "lbc-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "leanbc"
+path = "src/main.rs"
+
+[dependencies]
+lbc-isa = { path = "../lbc-isa" }
+lbc-vm = { path = "../lbc-vm" }
+lbc-kernel = { path = "../lbc-kernel" }
+lbc-analyze = { path = "../lbc-analyze" }
+lbc-olean = { path = "../lbc-olean" }

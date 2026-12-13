@@ -1,0 +1,16 @@
+[package]
+name = "lbc-analyze"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = ["skeleton"]
+skeleton = []
+
+[dependencies]
+lbc-isa = { path = "../lbc-isa" }
+lbc-vm = { path = "../lbc-vm" }
+
+[dev-dependencies]
+lbc-kernel = { path = "../lbc-kernel" }

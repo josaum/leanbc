@@ -1,0 +1,9 @@
+[package]
+name = "lbc-kernel"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+lbc-isa = { path = "../lbc-isa" }
+lbc-vm = { path = "../lbc-vm" }
