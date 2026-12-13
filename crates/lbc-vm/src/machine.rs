@@ -345,6 +345,23 @@ impl<'a, 'c> Vm<'a, 'c> {
         let Some(ConstantInfo::Def(def)) = self.get_decl(cid) else {
             return Ok(None);
         };
+        let cmeta = self.meta.get(cid);
+        if (cmeta & CM_IS_NAT_BUILTIN) != 0 && args.len() >= 2 {
+            // Try O(1) BigNat kernel reduction (allowing full `whnf` on arguments without
+            // unfolding `cid` itself via `in_extract_nat`) before ever δ-unfolding a Nat
+            // builtin into its unary Peano `Nat.rec` / `Nat.brecOn` body.
+            let mut app = arena.mk_const(cid, lvls);
+            for &a in args {
+                app = arena.mk_app(app, a);
+            }
+            let prev_in = self.in_extract_nat;
+            self.in_extract_nat = true;
+            let reduced = self.whnf_impl(arena, app, true, k_hook)?;
+            self.in_extract_nat = prev_in;
+            if reduced != app {
+                return Ok(Some(reduced));
+            }
+        }
         if !def.code.is_none() {
             let vm_args: Vec<VmVal> = args.iter().map(|&a| VmVal::Expr(a)).collect();
             let val = self.exec_bytecode(arena, def.code, lvls, Vec::new(), vm_args, false, k_hook)?;
@@ -1067,7 +1084,12 @@ impl<'a, 'c> Vm<'a, 'c> {
                                 }
                             }
                             NatHead::Other => {
-                                if !tried_full {
+                                // Only force full δ-unfolding on Nat builtin operands when the
+                                // caller asked for full `whnf` (`saved_unfold == true`). Inside
+                                // `whnf_core` (`saved_unfold == false`), keep operands lazy so
+                                // `is_def_eq` can match equal heads/sealed defs without forcing
+                                // 2^31-step Peano unfolding of open terms (e.g. `BitVec.Signed.rotate`).
+                                if !tried_full && saved_unfold {
                                     let (h, _) = Self::split_app(arena, val);
                                     let is_nat_head = matches!(
                                         arena.expr_kind(h),
