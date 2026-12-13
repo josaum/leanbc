@@ -465,12 +465,13 @@ fn lower_level(
         RawLevel::Max(u, v) => {
             let lu = lower_level(raw_mod, *u, arena, nc, lp_pos, lvl_cache);
             let lv = lower_level(raw_mod, *v, arena, nc, lp_pos, lvl_cache);
-            arena.lvl_max(lu, lv)
+            // Preserve the same raw levels as the streaming reader.
+            arena.intern_level(LevelNode::Max(lu, lv))
         }
         RawLevel::IMax(u, v) => {
             let lu = lower_level(raw_mod, *u, arena, nc, lp_pos, lvl_cache);
             let lv = lower_level(raw_mod, *v, arena, nc, lp_pos, lvl_cache);
-            arena.lvl_imax(lu, lv)
+            arena.intern_level(LevelNode::IMax(lu, lv))
         }
         RawLevel::Param(rn) => {
             let nid = intern_raw_name(raw_mod, *rn, arena, nc);

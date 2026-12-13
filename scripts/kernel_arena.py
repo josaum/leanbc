@@ -11,6 +11,8 @@ import tarfile
 import tempfile
 import time
 
+from kernel_cases import binder_variant, generate
+
 FIXTURES = Path(__file__).resolve().parents[1] / "tests" / "kernel-arena"
 ARCHIVE_SHA256 = "11ac498471937f0387e10dc9b29f78492450a8845fffb8fece51f113d41377d2"
 DUPLICATES = {
@@ -61,34 +63,36 @@ def change_magma_operation(source):
     source.write_bytes(data.replace(old, new))
 
 
-def binder_variant(depth, valid):
-    """Prove ∀ P : Prop, P → … → P, or return P itself instead of its proof."""
-    rows = [
-        {"meta": {"exporter": {"name": "leanbc-test", "version": "0.1.0"},
-                  "format": {"version": "3.1.0"}, "lean": {"version": "4.35.0",
-                  "githash": "eb6cafb7290e8bd5f2937522d8d804f58f02bafc"}}},
-        {"in": 1, "str": {"pre": 0, "str": "binderTest"}},
-    ]
-
-    def expr(**node):
-        idx = len(rows) - 2
-        rows.append({"ie": idx, **node})
-        return idx
-
-    prop = expr(sort=0)
-    variables = [expr(bvar=i) for i in range(depth + 1)]
-    ty = variables[depth]
-    value = variables[depth - 1 if valid else depth]
-    for domain in reversed([prop, *variables[:depth]]):
-        binder = {"name": 0, "type": domain, "binderInfo": "default"}
-        ty = expr(forallE=dict(binder, body=ty))
-        value = expr(lam=dict(binder, body=value))
-    rows.append({"thm": {"all": [1], "levelParams": [], "name": 1, "type": ty, "value": value}})
-    return "".join(json.dumps(row) + "\n" for row in rows)
+# Exit code 1 is shared by kernel errors, bad command lines and I/O failures.
+# Never infer rejection from the exit status alone.
+INCONCLUSIVE = re.compile(
+    r"fuel exhausted|OutOfFuel|RecursionLimit|CallDepthExceeded|recursion depth|call depth|"
+    r"stack overflow|memory allocation|out of memory|i/o error|missing import|no such file|"
+    r"\bpanic(?:ked)?\b|heartbeat limit|maximum recursion|interrupted|internal error",
+    re.I,
+)
+KERNEL_ERROR = re.compile(
+    r"error: (?:type mismatch|invalid (?:constructor|inductive|recursor|quotient|projection)|"
+    r"expected (?:Pi|Sort)|illegal Prop elimination|strict positivity violation|"
+    r"duplicate (?:universe parameter|declaration)|unbound (?:de Bruijn|universe parameter)|"
+    r"universe level arity mismatch|safe declaration|forbidden self/forward reference|"
+    r"unknown (?:constant|local fvar)|unexpected free variable)"
+)
 
 
-def check(cmd, accept, timeout=60, duplicate=False):
-    """Never count a crash, resource limit, or failed conversion as a rejection."""
+# The bundle CLI prints the Rust variant. VM errors and missing builtins
+# are inconclusive even when wrapped in a Kernel diagnostic.
+BUNDLE_ERROR = re.compile(
+    r"error: Kernel\((?:UnknownConst|DuplicateDeclaration|UnexpectedBVar|UnknownFVar|"
+    r"LevelArityMismatch|DuplicateLevelParam|UnboundLevelParam|FreeVarInInput|LooseBVarInInput|"
+    r"ForwardOrSelfRef|InvalidConstructor|ExpectedSort|ExpectedPi|TypeMismatch|InvalidProj|"
+    r"PropEliminationForbidden|UnsafeDependency|InvalidInductive|NonStrictlyPositive|"
+    r"InvalidRecursor|InvalidQuot)\b"
+)
+
+
+def run(cmd, timeout, memory_mib=3072):
+    """Keep tool failures distinct from semantic disagreements."""
     start = time.monotonic()
     peak = 0
     with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True) as proc:
@@ -104,109 +108,248 @@ def check(cmd, accept, timeout=60, duplicate=False):
                 match = re.search(r"VmRSS:\s+(\d+)", status)
                 if match:
                     peak = max(peak, int(match[1]))
-                if time.monotonic() - start > timeout or peak > 3 * 1024**2:
+                if time.monotonic() - start > timeout or peak > memory_mib * 1024:
                     proc.kill()
                     proc.communicate()
-                    raise RuntimeError(f"resource limit ({timeout}s, 3 GiB RSS) for {cmd}")
-    if proc.returncode != (0 if accept else 1):
-        raise RuntimeError(f"unexpected exit {proc.returncode} for {cmd}: {text[:600]}")
-    if not accept:
-        if duplicate and "duplicate declaration" not in text.lower():
-            raise RuntimeError(f"did not reject duplicate declaration: {text[:600]}")
-        if not text or re.search(
-            "fuel exhausted|recursion depth|call depth|stack overflow|memory allocation|"
-            "out of memory|i/o error|missing import|no such file|panicked", text, re.I
-        ):
-            raise RuntimeError(f"inconclusive rejection for {cmd}: {text[:600]}")
-    return text, round(time.monotonic() - start, 4), peak
+                    raise RuntimeError(f"resource limit ({timeout}s, {memory_mib} MiB RSS) for {cmd}")
+    if proc.returncode not in (0, 1) or INCONCLUSIVE.search(text):
+        raise RuntimeError(f"inconclusive exit {proc.returncode} for {cmd}: {text[:600]}")
+    return proc.returncode, text, round(time.monotonic() - start, 4), peak
 
 
-def replay(name, source, accept, binary, lean, timeout):
+def verdict(engine, code, text, count, duplicate):
+    """Require a positive check or a recognized rejection on each path."""
+    if code == 0:
+        if engine == "lean":
+            return True if text.strip() == "Lean default kernel accepts the solution" else None
+        if engine == "fresh":
+            return True if text.strip() == "replaying ArenaInput with --fresh" else None
+        if engine == "stream":
+            return True if text.startswith("OK [stream]") and f"decls={count} verified={count} " in text else None
+        if engine == "compile":
+            return True if text.startswith("Compiled ") else None
+        if text.startswith("VERIFIED OK") and re.search(rf"Declarations checked: {count}\b", text):
+            return True
+        return None
+    if code != 1:
+        return None
+    if duplicate:
+        if engine == "fresh":
+            return False if "environment already contains" in text else None
+        return False if "duplicate declaration" in text.lower() else None
+    if engine == "lean":
+        if text.startswith(("Lean default kernel rejects the solution:", "Quotient post-check rejects the solution:",
+                            "Lean default kernel accepts the solution\nQuotient post-check rejects the solution:")):
+            return False
+    elif engine == "fresh":
+        if "uncaught exception: while replaying declaration " in text:
+            return False
+    elif engine == "bundle":
+        if BUNDLE_ERROR.match(text):
+            return False
+    elif engine != "compile" and KERNEL_ERROR.match(text):
+        return False
+    return None
+
+
+def check_mutation(engine, text, family):
+    """A malformed helper or unrelated error must never pass a negative control."""
+    arity = family == "instantiation"
+    if engine in ("lean", "fresh"):
+        expected = ("incorrect number of universe levels parameters for 'ident'" if arity else
+                    "declaration type mismatch, 'candidate'")
+        if "while replaying declaration 'candidate'" not in text:
+            raise RuntimeError(f"wrong declaration rejected: {text[:600]}")
+    elif engine == "bundle":
+        expected = "LevelArityMismatch" if arity else 'TypeMismatch { const_name: "candidate"'
+    else:
+        expected = "universe level arity mismatch" if arity else "type mismatch in `candidate`"
+    if expected not in text:
+        raise RuntimeError(f"wrong {engine} rejection: {text[:600]}")
+
+
+def probe_candidate(source, obj, binary, count, timeout):
+    """Recheck Lean's inferred type and compare both transitive axiom sets."""
+    inferred = obj.with_name("Inferred.olean")
+    inferred.unlink(missing_ok=True)
+    code, text, _, _ = run([source.parent / "bridge", "--probe", inferred, source], timeout)
+    if code or not inferred.exists():
+        raise RuntimeError(f"Lean inference failed: {text[:600]}")
+    info = json.loads(text)
+    code, text, _, _ = run([binary, "stream", inferred, "--no-analyze"], timeout)
+    if verdict("stream", code, text, count, False) is not True:
+        raise RuntimeError(f"inferred type failed: {text[:600]}")
+    code, text, _, _ = run([binary, "audit", obj, "--axioms", "candidate"], timeout)
+    matches = re.findall(r"^AXIOMS \| candidate: \[(.*)\]$", text, re.M)
+    if code or len(matches) != 1:
+        raise RuntimeError(f"missing axiom report: {text[:600]}")
+    axioms = matches[0].split(", ") if matches[0] else []
+    if sorted(axioms) != sorted(info["axioms"]):
+        raise RuntimeError(f"axiom disagreement: Lean={info['axioms']}, LeanBC={axioms}")
+    return dict(axioms=axioms, inferred_type_changed=info["changed"])
+
+
+def replay(name, source, accept, binary, lean, timeout, lean_mib=9216, family=None):
     root = source.parent
     obj = root / "ArenaInput.olean"
     duplicate = name in DUPLICATES
     parts = split_duplicate(source, root) if duplicate else [source]
-    count = int(subprocess.check_output([root / "bridge", obj, *parts], timeout=60))
-    text, elapsed, peak = check([binary, "stream", obj, "--no-analyze"], accept, timeout, duplicate)
-    if accept and (not count or f"decls={count} verified={count} " not in text):
-        raise RuntimeError(f"incomplete verification: {text[:600]}")
-    if not accept and not text.startswith("error: "):
-        raise RuntimeError(f"unexpected rejection: {text[:600]}")
+    obj.unlink(missing_ok=True)
+    code, text, _, _ = run([root / "bridge", obj, *parts], 60)
+    if code or not obj.exists() or not text.strip().isdigit() or int(text) == 0:
+        raise RuntimeError(f"conversion failed: {text[:600]}")
+    count = int(text)
+    observations = {}
+    diagnostics = {}
+
+    def observe(engine, cmd):
+        limit = lean_mib if engine == "lean" else 3072
+        code, output, seconds, peak = run(cmd, timeout, limit)
+        seen = verdict(engine, code, output, count, duplicate)
+        if seen is None:
+            raise RuntimeError(f"inconclusive {engine} exit {code}: {output[:600]}")
+        observations[engine] = dict(accepted=seen, seconds=seconds, sampled_peak_kib=peak)
+        expected = not duplicate if engine == "compile" else accept
+        if seen != expected:
+            diagnostics[engine] = output[:600]
+        elif family and not seen:
+            check_mutation(engine, output, family)
+        return output
+
+    # The original export is the reference. In particular the bridge must
+    # never be able to turn a rejected export into a matching pair of accepts.
+    checker = lean / "bin" / "leanchecker"
+    observe("lean", [checker, "--from-export", source])
+    text = observe("stream", [binary, "stream", obj, "--no-analyze"])
+    focused = name in PROBES or name.startswith("generated/")
+    if focused:
+        observe("fresh", [checker, "--fresh", "--verbose", "ArenaInput"])
+        observe("check", [binary, "check", obj])
+    if focused or not accept:
+        observe("standalone", [binary, "check", obj, "--no-imports"])
+    bundle = obj.with_suffix(".lbc")
+    bundle.unlink(missing_ok=True)
+    observe("compile", [binary, "compile", obj, "--no-imports", "-o", bundle])
+    if bundle.exists() != (not duplicate):
+        raise RuntimeError(f"unexpected bundle availability: {diagnostics}")
+    if not duplicate:
+        observe("bundle", [binary, "check", bundle])
+    if diagnostics:
+        raise RuntimeError(f"expected accept={accept}, observations={observations}, disagreements={diagnostics}")
     if name == SHORT:
-        # Deterministic across hosts. Eager congruence used 14.6M nodes,
-        # whereas reducing the selected case uses fewer than 25k.
+        # Eager congruence used 14.6M nodes. Reducing the selected case uses fewer than 25k.
         scratch = re.search(r"peak_scratch=(\d+)", text)
         if not scratch or int(scratch[1]) > 100_000:
             raise RuntimeError(f"unused branch evaluated: {text[:600]}")
     if name == SHORT + "-bad" and "type mismatch in `short_circuit_and_bad`" not in text:
         raise RuntimeError(f"unexpected conditional rejection: {text[:600]}")
-    compare_lean = name in PROBES or name.startswith("generated/")
-    if compare_lean:
-        # Check both sides of the bridge against the pinned Lean kernel.
-        checker = lean / "bin" / "leanchecker"
-        check([checker, "--from-export", source], accept, timeout)
-        check([checker, "--fresh", "--verbose", "ArenaInput"], accept, timeout)
-        check([binary, "check", obj], accept, duplicate=duplicate)
-    if compare_lean or not accept:
-        check([binary, "check", obj, "--no-imports"], accept, timeout, duplicate)
-        bundle = obj.with_suffix(".lbc")
-        bundle.unlink(missing_ok=True)
-        check([binary, "compile", obj, "--no-imports", "-o", bundle], not duplicate, duplicate=duplicate)
-        if duplicate and bundle.exists():
-            raise RuntimeError("duplicate declarations produced a binary")
-        if not duplicate:
-            check([binary, "check", bundle], accept, timeout)
-    result = dict(case=name, accepted=accept, decls=count, seconds=elapsed, sampled_peak_kib=peak)
-    print(json.dumps(result), flush=True)
+    details = probe_candidate(source, obj, binary, count, timeout) if family and accept else {}
+    stream = observations["stream"]
+    return dict(case=name, expected=accept, decls=count, **stream, engines=observations, **details,
+                sha256=hashlib.sha256(source.read_bytes()).hexdigest())
+
+
+def shard(value):
+    try:
+        index, total = map(int, value.split("/"))
+        if 1 <= index <= total <= 238:
+            return index, total
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError("expected 1-based INDEX/TOTAL, e.g. 1/3")
+
+
+def build_bridge(root):
+    if "version 4.35.0," not in subprocess.check_output(["lean", "--version"], text=True):
+        raise SystemExit("Use Lean 4.35.0 for this snapshot.")
+    lean = Path(subprocess.check_output(["lean", "--print-prefix"], text=True).strip())
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    resource.setrlimit(resource.RLIMIT_STACK, (64 * 1024**2, 64 * 1024**2))
+    os.environ["LEAN_NUM_THREADS"] = "1"
+    subprocess.run(["lean", "-j1", "-c", root / "bridge.c", FIXTURES / "Bridge.lean"], check=True)
+    subprocess.run([lean / "bin" / "leanc", "-O2", "-o", root / "bridge", root / "bridge.c"], check=True)
+    os.environ["LEAN_PATH"] = os.pathsep.join([str(root), str(lean / "lib" / "lean")])
+    return lean
+
+
+def replay_archive(args, source, compare):
+    index, total = args.shard
+    limits = json.loads((FIXTURES / "timeouts.json").read_text())
+    with tarfile.open(args.archive) as archive:
+        if args.variants and index == 1:
+            for depth in (1, 4, 16, 96):
+                for valid in (True, False):
+                    source.write_text(binder_variant(depth, valid))
+                    name = f"generated/binders-{depth}-{'valid' if valid else 'invalid'}"
+                    compare(name, valid)
+        seen = set()
+        for position, entry in enumerate(archive):
+            verdict_label, path = entry.name.split("/", 1)
+            name = path.removesuffix(".ndjson")
+            if name in seen or verdict_label not in ("good", "bad") or not entry.isfile():
+                raise RuntimeError(f"invalid archive entry {entry.name}")
+            seen.add(name)
+            if position % total != index - 1 or (not args.full and name not in PROBES):
+                continue
+            source.write_bytes(archive.extractfile(entry).read())
+            compare(name, verdict_label == "good", limits.get(name, 60))
+            if args.variants and name == MAGMA:
+                change_magma_operation(source)
+                compare("generated/magma-add-mod-7", False)
+        if not PROBES <= seen or len(seen) != 238:
+            raise RuntimeError(f"incomplete archive ({len(seen)} cases)")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("archive", type=Path)
-    parser.add_argument("--full", action="store_true", help="replay all 238 available exports")
-    parser.add_argument("--variants", action="store_true", help="also check eight binder variants and one altered countermodel")
+    parser.add_argument("archive", type=Path, nargs="?", help="pinned Arena export archive")
+    parser.add_argument("--full", action="store_true", help="compare all 238 exports to leanchecker")
+    parser.add_argument("--variants", action="store_true", help="add eight binder proofs and one altered countermodel")
+    parser.add_argument("--shard", type=shard, default=(1, 1), help="run archive shard INDEX/TOTAL with --full")
+    parser.add_argument("--lean-memory-mib", type=int, default=9216, help="RSS limit for leanchecker --from-export")
+    parser.add_argument("--pairs", type=int, default=0, help="number of generated valid/invalid pairs")
+    parser.add_argument("--seed", type=int, default=0, help="seed for generated pairs")
+    parser.add_argument("--start", type=int, default=0, help="first pair index, starting at zero")
+    parser.add_argument("--failures", type=Path, help="save failing original exports to this directory")
     args = parser.parse_args()
-    if hashlib.sha256(args.archive.read_bytes()).hexdigest() != ARCHIVE_SHA256:
+    if not args.archive and (not args.pairs or args.full or args.variants):
+        parser.error("provide an archive or use --pairs without archive flags")
+    if args.shard != (1, 1) and not args.full:
+        parser.error("--shard requires --full")
+    if args.pairs < 0 or args.start < 0 or args.lean_memory_mib <= 0:
+        parser.error("invalid pair range or memory limit")
+    if args.archive and hashlib.sha256(args.archive.read_bytes()).hexdigest() != ARCHIVE_SHA256:
         raise SystemExit("Unexpected Arena archive. Review the snapshot before updating its hash.")
-    if "version 4.35.0," not in subprocess.check_output(["lean", "--version"], text=True):
-        raise SystemExit("Use Lean 4.35.0 for this snapshot.")
-    lean = Path(subprocess.check_output(["lean", "--print-prefix"], text=True).strip())
-    limits = json.loads((FIXTURES / "timeouts.json").read_text())
-    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    resource.setrlimit(resource.RLIMIT_STACK, (64 * 1024**2, 64 * 1024**2))
-    os.environ["LEAN_NUM_THREADS"] = "1"
-    with tempfile.TemporaryDirectory() as tmp, tarfile.open(args.archive) as archive:
+    binary = args.binary.resolve()
+    failed = []
+    with tempfile.TemporaryDirectory() as tmp:
         root = Path(tmp)
         source = root / "input.ndjson"
-        subprocess.run(["lean", "-j1", "-c", root / "bridge.c", FIXTURES / "Bridge.lean"], check=True)
-        subprocess.run([lean / "bin" / "leanc", "-O2", "-o", root / "bridge", root / "bridge.c"], check=True)
-        os.environ["LEAN_PATH"] = os.pathsep.join([tmp, str(lean / "lib" / "lean")])
-        if args.variants:
-            for depth in (1, 4, 16, 96):
-                for valid in (True, False):
-                    source.write_text(binder_variant(depth, valid))
-                    name = f"generated/binders-{depth}-{'valid' if valid else 'invalid'}"
-                    replay(name, source, valid, args.binary.resolve(), lean, 60)
-        seen = set()
-        for entry in archive:
-            verdict, path = entry.name.split("/", 1)
-            name = path.removesuffix(".ndjson")
-            if not args.full and name not in PROBES:
-                continue
-            if name in seen or verdict not in ("good", "bad") or not entry.isfile():
-                raise RuntimeError(f"invalid archive entry {entry.name}")
-            seen.add(name)
-            source.write_bytes(archive.extractfile(entry).read())
+        lean = build_bridge(root)
+
+        def compare(name, accept, timeout=60, family=None):
             try:
-                replay(name, source, verdict == "good", args.binary.resolve(), lean, limits.get(name, 60))
-                if args.variants and name == MAGMA:
-                    change_magma_operation(source)
-                    replay("generated/magma-add-mod-7", source, False, args.binary.resolve(), lean, 60)
-            except Exception as err:
-                raise RuntimeError(f"{name}: {err}") from err
-        if not PROBES <= seen or len(seen) != (238 if args.full else len(PROBES)):
-            raise RuntimeError(f"incomplete replay ({len(seen)} cases)")
+                row = replay(name, source, accept, binary, lean, timeout, args.lean_memory_mib, family)
+            except (RuntimeError, subprocess.SubprocessError, json.JSONDecodeError) as err:
+                failed.append(name)
+                data = source.read_bytes()
+                row = dict(case=name, expected=accept, error=str(err), sha256=hashlib.sha256(data).hexdigest())
+                if args.failures:
+                    args.failures.mkdir(parents=True, exist_ok=True)
+                    (args.failures / (row["sha256"] + ".ndjson")).write_bytes(data)
+            print(json.dumps(row), flush=True)
+
+        if args.archive:
+            replay_archive(args, source, compare)
+        for index in range(args.start, args.start + args.pairs):
+            family, (valid, invalid) = generate(args.seed, index)
+            for accept, data in ((True, valid), (False, invalid)):
+                source.write_text(data)
+                name = f"pairs/{args.seed}/{index}/{family}/{'valid' if accept else 'invalid'}"
+                compare(name, accept, family=family)
+    if failed:
+        raise SystemExit(f"{len(failed)} failed comparisons: {', '.join(failed[:10])}")
 
 
 if __name__ == "__main__":

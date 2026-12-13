@@ -940,31 +940,58 @@ impl Arena {
         self.intern_level(LevelNode::Succ(u))
     }
 
+    pub fn level_is_nonzero(&self, l: LevelId) -> bool {
+        match self.levels[l.0 as usize] {
+            LevelNode::Zero | LevelNode::Param(_) | LevelNode::ParamName(_) => false,
+            LevelNode::Succ(_) => true,
+            LevelNode::Max(u, v) => self.level_is_nonzero(u) || self.level_is_nonzero(v),
+            LevelNode::IMax(_, v) => self.level_is_nonzero(v),
+        }
+    }
+
+    pub fn level_offset(&self, mut l: LevelId) -> (LevelId, u32) {
+        let mut k = 0;
+        while let LevelNode::Succ(inner) = self.levels[l.0 as usize] {
+            k += 1;
+            l = inner;
+        }
+        (l, k)
+    }
+
+    /// Smart constructors for inferred and instantiated levels. Decoders must
+    /// instead preserve raw nodes until the kernel asks for a normal form.
     pub fn lvl_max(&mut self, u: LevelId, v: LevelId) -> LevelId {
-        if u == v {
+        if u == v || v == LevelId(0) {
             return u;
         }
         if u == LevelId(0) {
             return v;
         }
-        if v == LevelId(0) {
-            return u;
+        for (outer, inner) in [(v, u), (u, v)] {
+            if let LevelNode::Max(a, b) = self.levels[outer.0 as usize]
+                && (a == inner || b == inner)
+            {
+                return outer;
+            }
+        }
+        let (a, i) = self.level_offset(u);
+        let (b, j) = self.level_offset(v);
+        if a == b {
+            return if i > j { u } else { v };
         }
         self.intern_level(LevelNode::Max(u, v))
     }
 
     pub fn lvl_imax(&mut self, u: LevelId, v: LevelId) -> LevelId {
-        if v == LevelId(0) {
-            return LevelId(0);
-        }
-        if matches!(self.levels[v.0 as usize], LevelNode::Succ(_)) {
+        if self.level_is_nonzero(v) {
             return self.lvl_max(u, v);
         }
-        if u == LevelId(0) {
+        if v == LevelId(0)
+            || u == LevelId(0)
+            || u == v
+            || matches!(self.levels[u.0 as usize], LevelNode::Succ(LevelId(0)))
+        {
             return v;
-        }
-        if u == v {
-            return u;
         }
         self.intern_level(LevelNode::IMax(u, v))
     }

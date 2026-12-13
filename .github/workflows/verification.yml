@@ -41,14 +41,19 @@ jobs:
           "$RUNNER_TEMP/smoke" "$RUNNER_TEMP/prelude.lbc"
           cargo build --locked --profile wasm --target wasm32-unknown-unknown -p lbc-ffi --no-default-features
           wc -c target/wasm32-unknown-unknown/wasm/lbc_ffi.wasm
-      - name: Replay Lean Kernel Arena
+      - name: Test differential runner
+        run: python3 -m unittest discover -s scripts -p 'test_kernel*.py'
+      - name: Compare Lean Kernel Arena and generated pairs with Lean
         run: |
           curl -fsSL --retry 3 https://arena.lean-lang.org/lean-arena-tests.tar.gz -o "$RUNNER_TEMP/arena.tar.gz"
           flags=(--variants)
+          pairs=12
           if [[ "$GITHUB_EVENT_NAME" == schedule || "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then
             flags+=(--full)
+            pairs=512
           fi
-          python3 scripts/kernel_arena.py target/release/leanbc "$RUNNER_TEMP/arena.tar.gz" "${flags[@]}"
+          python3 scripts/kernel_arena.py target/release/leanbc "$RUNNER_TEMP/arena.tar.gz" \
+            "${flags[@]}" --pairs "$pairs" --seed 0
       - name: Verify a Mathlib module and its Lean dependencies
         if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: |

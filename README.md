@@ -10,7 +10,7 @@ A standalone, clean-room Rust substitute for Lean 4's trusted proof kernel and r
 - **Zero-Dependency `#![no_std]` TCB (`lbc-isa` + `lbc-vm` + `lbc-kernel`):**
   - `lbc-isa`: Canonical `.lbc` v1 binary format (strict UTF-8 validation on all string spans), 16-byte packed hash-consed `ExprNode` dual arena (bit-31 `PermArena` vs `ScratchArena` with O(1) apoptosis), generation-stamped O(1)-clear `GenMap`/`GenSet`, 64-bit `ConstMetaTable` Holland-schema descriptors, pure-Rust arbitrary-precision `BigNat`, and 32-bit call-by-name ZAM bytecode ISA.
   - `lbc-vm`: In-TCB ZAM bytecode recompiler (`recompile_trusted_bytecode` / `compile_chunk`), open-term call-by-name ZAM reduction VM with **O(1)-stack explicit continuation frames** (`WhnfFrame::{Proj, AppHead, RecMajor, QuotMajor, NatExtract}` + `BcCallFrame` for non-tail closures), `CertifiedRewriteTable` O(1) rewrite matcher, `VmVal::Thunk`, `GRAB`, `TAIL_APPLY`, O(1)-clear WHNF/WHNF-core/Nat caches, zero-alloc `[u32; 64]` stack + hoisted spill `string_lit_to_ctor`, structurally validated `WellKnown` `Nat`/`String`/`List`/`Char`/`Eq` fast paths, `whnf_fvar` zeta-reduction, `Rec`/`Proj`/`Quot`.
-  - `lbc-kernel`: Lean-4-compatible CIC typechecker (`LbcStreamSession`, zero-clone `KernelScratch`, 64-byte adaptive horizon-melting controller + co-unfold bitset + XOR rollback stack, `certify_rewrite` unmodified-`is_def_eq` certification gate adding 0 B of trust, demand-driven topological verification, complete max-normal-form universe decision procedure with `imax` case splits, bidirectional inference, lazy-delta `isDefEq`, proof irrelevance, λ-eta, unit/structure-eta + `is_def_eq_unit_like`, string-literal `String.ofList` defeq, K-reduction, strict positivity + nested inductive + recursor + canonical `Quot` verification, and exact unbounded bitwise transitive `sorryAx`/axiom analysis).
+  - `lbc-kernel`: Lean-4-compatible CIC typechecker (`LbcStreamSession`, zero-clone `KernelScratch`, 64-byte adaptive horizon-melting controller + co-unfold bitset + XOR rollback stack, `certify_rewrite` unmodified-`is_def_eq` certification gate adding 0 B of trust, demand-driven topological verification, Lean-style universe normalization and separate constructor field bounds, bidirectional inference, lazy-delta `isDefEq`, proof irrelevance, λ-eta, unit/structure-eta + `is_def_eq_unit_like`, string-literal `String.ofList` defeq, K-reduction, strict positivity + nested inductive + recursor + canonical `Quot` verification, and exact unbounded bitwise transitive `sorryAx`/axiom analysis).
 - **Zero-Dependency `#![no_std]` 7-Stage Tiny-Encoders (`lbc-pack`, outside TCB):**
   - Implements `.lbc2` (Cayley DAG Re-Pair + Holland opcodes + delta-LEB128), **7-stage multi-chained `.lbc3`** (Cayley DAG Re-Pair → Holland 8/8 pure 1-instruction opcodes → Hamilton reverse-child DFS post-order locality → Napier *Mirabilis Abbreviatio* `clz` log-scale/mantissa split → Dirac 128-slot L1 MTF impulse rings + Bra-Ket dual origin → Maxwell temperature-separated channels → division-free 12-bit `#![no_std]` Shannon rANS), portable `.lbcp` Extension Packs, and standalone `#![no_std]` Rust tiny-encoder codegen.
 - **Offline Data-Driven Extension Pack Discovery & LeJEPA+SIGReg (`lbc-profile`, outside TCB):**
@@ -24,7 +24,7 @@ A standalone, clean-room Rust substitute for Lean 4's trusted proof kernel and r
   - Strictly outside the TCB (`lbc-isa`, `lbc-vm`, and `lbc-kernel` never depend on `lbc-analyze`).
   - Feature-gated `skeleton` formatter (`default = ["skeleton"]`; disabled in `lbc-olean` and `lbc-ffi` so `core::fmt` formatting tables never bloat WASM builds).
   - Provides `AxiomTaint` (256-bit inline mask + sorted spill `Vec<u32>`), `DeclDigest`, `CorpusIndex` with transitive dependency-cone BFS (`extract_dependency_cone`), `PreApoptosisAnalyzer` (runs while proof bodies are still live in `ScratchArena`), and `export_skeleton` (reads exclusively from `PermArena`, emitting proof-free canonical signatures/definitions).
-- **C ABI & WebAssembly (`lbc-ffi`):** Exports `lbc_verify_bundle`, `lbc_session_new`, `lbc_session_verify_lbc`, `lbc_session_digest_count`, `lbc_session_get_digest` (exact 48-byte `LbcDeclDigestFfi` with explicit `_reserved: u32` aligning `taint_words` to offset 16; return codes `0` ok, `1` out-of-range, `2` `analyze` feature disabled, `-1` null pointer), and `lbc_session_free` ([leanbc.h](crates/lbc-ffi/include/leanbc.h)). The optional `analyze` feature is enabled by default. Each verification replaces the session’s digests. A failed call leaves the session with zero digests, even if a prefix passed. A standalone FFI build omits the kernel's `diagnostic-names` feature because the ABI returns status codes. The CLI keeps named errors. With Rust 1.100.1, the bare `wasm32-unknown-unknown` build measured 229,503 bytes using `--no-default-features` and the `wasm` profile. The workflow prints its size on every run.
+- **C ABI & WebAssembly (`lbc-ffi`):** Exports `lbc_verify_bundle`, `lbc_session_new`, `lbc_session_verify_lbc`, `lbc_session_digest_count`, `lbc_session_get_digest` (exact 48-byte `LbcDeclDigestFfi` with explicit `_reserved: u32` aligning `taint_words` to offset 16; return codes `0` ok, `1` out-of-range, `2` `analyze` feature disabled, `-1` null pointer), and `lbc_session_free` ([leanbc.h](crates/lbc-ffi/include/leanbc.h)). The optional `analyze` feature is enabled by default. Each verification replaces the session’s digests. A failed call leaves the session with zero digests, even if a prefix passed. A standalone FFI build omits the kernel's `diagnostic-names` feature because the ABI returns status codes. The CLI keeps named errors. With Rust 1.100.1, the bare `wasm32-unknown-unknown` build measured 229,448 bytes using `--no-default-features` and the `wasm` profile. The workflow prints its size on every run.
 
 ## Quickstart
 
@@ -118,25 +118,40 @@ On Linux with Lean 4.35.0, Python 3.10+ and a release CLI, replay the
 
 ```bash
 curl -fsSL https://arena.lean-lang.org/lean-arena-tests.tar.gz -o /tmp/arena.tar.gz
-python3 scripts/kernel_arena.py target/release/leanbc /tmp/arena.tar.gz --variants
-# Add --full for the 238 available archive cases.
+python3 scripts/kernel_arena.py target/release/leanbc /tmp/arena.tar.gz --variants --pairs 12
+# Run only a particular generated pair, with no archive download.
+python3 scripts/kernel_arena.py target/release/leanbc --seed 0 --start 5 --pairs 1
+python3 -m unittest discover -s scripts -p 'test_kernel*.py'
 ```
 
-The runner checks the archive SHA-256 before parsing. Twelve focused cases compare
-Lean's checker on both sides of the export conversion with LeanBC's streaming,
-standalone and binary paths. The valid short-circuit example must stay within
-100,000 peak scratch expressions. The invalid one must fail with a type
-mismatch in the expected theorem. The compiler must reject the six duplicate-name
-cases before writing a bundle. `--variants` adds eight binder proofs and a
-countermodel whose operation changes from constant zero to addition modulo
-seven while retaining its original proof. Both kernels must reject that proof.
-Full runs also check the remaining negative cases through standalone and
-binary verification. Crashes, timeouts and fuel exhaustion fail the run.
+The runner checks the archive SHA-256. It compares each original export with
+`leanchecker --from-export`, then verifies the converted `.olean` and compiled
+`.lbc` with LeanBC. The compiler must reject all six duplicate-name inputs before
+writing a bundle. Negative cases also exercise standalone verification. Twelve
+focused cases and the nine `--variants` additionally replay the converted module
+with Lean's `--fresh` and LeanBC's `check`. The variants cover deep binders and
+a finite countermodel with a changed operation. A short-circuit regression
+limits peak scratch use to 100,000 expressions and checks the failing theorem.
 
-Scheduled and manual CI also replay the full available archive under a sampled
-3 GiB RSS guard per case and check the import graph of Mathlib's
-`Mathlib.Tactic.Linter.DirectoryDependency` separately. The archive omits the
-full Mathlib export. Benchmark agreement does not establish kernel soundness.
+`--pairs N` generates one valid and one altered body per index. Cases cover
+dependent binders, beta and let reduction, universe equality, argument counts
+and transitive axiom dependencies. For example, `max (imax u v) v` and
+`imax u v` agree for all numerical assignments but Lean 4.35 gives them distinct
+normal forms. Each negative must fail for the intended reason. For each positive,
+LeanBC rechecks the body against the type inferred by Lean's kernel and its audit
+must agree with `Lean.collectAxioms`.
+
+Each JSON line includes the input digest and per-checker observations on success.
+Crashes, timeouts, incomplete verification and unknown diagnostics fail the run.
+Use `--failures DIR` to save failing inputs and `--seed S --start I --pairs 1`
+to reproduce a generated pair. Scheduled and manual CI run 512 pairs and
+`--full` for all 238 archived exports. To split the archive across workers, use
+`--full --shard 1/3`, then `2/3` and `3/3`. The sampled RSS limits are 3 GiB
+per LeanBC process and 9 GiB for Lean's original export replay
+(`--lean-memory-mib`). The deepest list case can use about 8 GiB in Lean.
+CI checks the imports of Mathlib's `Mathlib.Tactic.Linter.DirectoryDependency`
+separately. The archive omits the full Mathlib export. Agreement on these
+cases does not establish kernel soundness.
 
 ## Security Hardening & Kernel Completeness
 

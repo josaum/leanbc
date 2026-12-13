@@ -1469,12 +1469,13 @@ impl OleanStreamSession {
                     2 => {
                         let u = self.decode_level_direct(view, view.ctor_obj(loc, 0)?)?;
                         let v = self.decode_level_direct(view, view.ctor_obj(loc, 1)?)?;
-                        self.arena.lvl_max(u, v)
+                        // Preserve the serialized level tree for Lean's offset-sensitive normalization.
+                        self.arena.intern_level(LevelNode::Max(u, v))
                     }
                     3 => {
                         let u = self.decode_level_direct(view, view.ctor_obj(loc, 0)?)?;
                         let v = self.decode_level_direct(view, view.ctor_obj(loc, 1)?)?;
-                        self.arena.lvl_imax(u, v)
+                        self.arena.intern_level(LevelNode::IMax(u, v))
                     }
                     4 | 5 => {
                         let nid = self.intern_name_direct(view, view.ctor_obj(loc, 0)?)?;

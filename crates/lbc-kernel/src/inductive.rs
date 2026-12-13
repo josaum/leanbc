@@ -174,7 +174,12 @@ fn verify_constructor(
                 if !ind_is_prop {
                     let field_sort_ty = tc.infer_type(binder_type)?;
                     let field_sort = tc.ensure_sort(field_sort_ty)?;
-                    if !level::is_geq(tc.arena, ind_sort, field_sort) {
+                    if !level::is_geq_in(
+                        tc.arena,
+                        ind_sort,
+                        field_sort,
+                        &cval.header.level_params,
+                    ) {
                         tc.truncate_lctx(saved);
                         return Err(KernelError::InvalidInductive {
                             name: diagnostic_name(tc.arena, cval.header.name),

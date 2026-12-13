@@ -185,6 +185,7 @@ const MAX_ETA_DEPTH: u16 = 16;
 /// Zero-clone, zero-allocation adapter hooking `TypeChecker` directly into `lbc-vm`'s K-rule
 /// and structure-eta callbacks using `GenMap::placeholder()` swaps.
 struct KernelKHook<'b, 'a> {
+    current_const_id: ConstId,
     decls: &'a [ConstantInfo],
     meta: &'a ConstMetaTable,
     code: &'a [u32],
@@ -263,7 +264,7 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
                 code: self.code,
                 wk: self.wk,
                 scratch: &mut temp,
-                current_const_id: ConstId(0),
+                current_const_id: self.current_const_id,
                 current_is_safe: false,
                 allow_forward_unsafe: self.allow_forward_unsafe,
                 visible_limit: self.visible_limit,
@@ -331,7 +332,7 @@ impl<'b, 'a> KRuleHook for KernelKHook<'b, 'a> {
                 code: self.code,
                 wk: self.wk,
                 scratch: &mut temp,
-                current_const_id: ConstId(0),
+                current_const_id: self.current_const_id,
                 current_is_safe: false,
                 allow_forward_unsafe: self.allow_forward_unsafe,
                 visible_limit: self.visible_limit,
@@ -517,6 +518,17 @@ impl<'a, 's> TypeChecker<'a, 's> {
         self.decls.get(id.0 as usize)
     }
 
+    #[inline]
+    fn levels_equiv(&mut self, u: LevelId, v: LevelId) -> bool {
+        if u == v {
+            return true;
+        }
+        let params = self
+            .get_decl(self.current_const_id)
+            .map_or(&[][..], |ci| ci.header().level_params.as_slice());
+        level::is_equiv_in(self.arena, u, v, params)
+    }
+
     #[inline(always)]
     pub fn lctx_len(&self) -> usize {
         self.scratch.lctx.len()
@@ -577,6 +589,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
         );
         let result = loop {
             let mut khook = KernelKHook {
+                current_const_id: self.current_const_id,
                 decls: self.decls,
                 meta: self.meta,
                 code: self.code,
@@ -1451,6 +1464,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     VmConfig { fuel: self.fuel },
                 );
                 let mut khook = KernelKHook {
+                    current_const_id: self.current_const_id,
                     decls: self.decls,
                     meta: self.meta,
                     code: self.code,
@@ -1613,13 +1627,13 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     b1[..n]
                         .iter()
                         .zip(b2[..n].iter())
-                        .all(|(&a, &b)| level::is_equiv(self.arena, a, b))
+                        .all(|(&a, &b)| self.levels_equiv(a, b))
                 } else {
                     let v1 = l1.to_vec();
                     let v2 = l2.to_vec();
                     v1.iter()
                         .zip(v2.iter())
-                        .all(|(&a, &b)| level::is_equiv(self.arena, a, b))
+                        .all(|(&a, &b)| self.levels_equiv(a, b))
                 }
             }
             (ExprKind::FVar(a), ExprKind::FVar(b)) if a == b => true,
@@ -1689,7 +1703,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
         }
 
         let structural = match (self.arena.expr_kind(t), self.arena.expr_kind(s)) {
-            (ExprKind::Sort(u), ExprKind::Sort(v)) => level::is_equiv(self.arena, u, v),
+            (ExprKind::Sort(u), ExprKind::Sort(v)) => self.levels_equiv(u, v),
             (ExprKind::FVar(a), ExprKind::FVar(b)) => a == b,
             (ExprKind::LitStr(a), ExprKind::LitStr(b)) => a == b,
             (
@@ -1709,7 +1723,7 @@ impl<'a, 's> TypeChecker<'a, 's> {
                     let v2 = l2.to_vec();
                     v1.iter()
                         .zip(v2.iter())
-                        .all(|(&a, &b)| level::is_equiv(self.arena, a, b))
+                        .all(|(&a, &b)| self.levels_equiv(a, b))
                 }
             }
             (
