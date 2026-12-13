@@ -13,7 +13,7 @@ use lbc_kernel::{
     verify_decl_in_scratch,
 };
 use lbc_vm::{CompileScratch, VmStats, WellKnown, WellKnownNames, compile_chunk};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -26,6 +26,7 @@ const LEAN_MPZ_TAG: u8 = 250;
 pub enum StreamError {
     Olean(OleanError),
     Kernel(KernelError),
+    MissingImport { module: String, imported_by: PathBuf },
 }
 
 impl fmt::Display for StreamError {
@@ -33,6 +34,14 @@ impl fmt::Display for StreamError {
         match self {
             Self::Olean(e) => write!(f, "{e}"),
             Self::Kernel(e) => write!(f, "{e}"),
+            Self::MissingImport {
+                module,
+                imported_by,
+            } => write!(
+                f,
+                "missing imported module `{module}` (imported by {})",
+                imported_by.display()
+            ),
         }
     }
 }
@@ -470,6 +479,11 @@ pub struct OleanStreamSession {
     pub summary: StreamSummary,
     /// `ConstId`s belonging to the most recently ingested module (entry module after `stream_module_graph`).
     pub last_module_consts: Vec<ConstId>,
+    /// Canonical `.olean` paths already ingested & verified in this session (enables O(1)
+    /// cross-paper Mathlib/PaperLib deduplication in `stream_module_graph_incremental`).
+    pub visited_modules: HashSet<PathBuf>,
+    /// Per-module declaration `ConstId` lists for already-visited modules.
+    pub module_consts: HashMap<PathBuf, Vec<ConstId>>,
 
     dummy_sort: ExprId,
     analyzer: PreApoptosisAnalyzer,
@@ -517,6 +531,8 @@ impl OleanStreamSession {
             digest_enabled: false,
             summary: StreamSummary::default(),
             last_module_consts: Vec::new(),
+            visited_modules: HashSet::with_capacity(4096),
+            module_consts: HashMap::with_capacity(4096),
             dummy_sort,
             analyzer: PreApoptosisAnalyzer::new(),
             name_to_const: GenMap::with_capacity(8192),
@@ -1087,6 +1103,56 @@ impl OleanStreamSession {
         )
     }
 
+    /// Streams an `.olean` and all its transitive imports, **reusing** `self.visited_modules`
+    /// across calls so a shared `Init + Mathlib + PaperLib` spine is verified **once** and every
+    /// subsequent paper/module verifies only its incremental delta in milliseconds.
+    pub fn stream_module_graph_incremental(
+        &mut self,
+        entry_olean: &Path,
+        search_paths: &[PathBuf],
+    ) -> Result<StreamSummary, StreamError> {
+        let mut visited = core::mem::take(&mut self.visited_modules);
+        let mut visiting: HashSet<PathBuf> = HashSet::new();
+        let res = self.stream_dfs(entry_olean, search_paths, &mut visited, &mut visiting, None);
+        self.visited_modules = visited;
+        res?;
+        let canon = std::fs::canonicalize(entry_olean).unwrap_or_else(|_| entry_olean.to_path_buf());
+        if let Some(cids) = self.module_consts.get(&canon) {
+            self.last_module_consts = cids.clone();
+        }
+        Ok(self.summary)
+    }
+
+    /// Incremental variant of [`Self::stream_module_graph_profile`] that reuses `self.visited_modules`
+    /// across multiple entry `.olean`s in a corpus run.
+    pub fn stream_module_graph_incremental_profile<F>(
+        &mut self,
+        entry_olean: &Path,
+        search_paths: &[PathBuf],
+        continue_on_error: bool,
+        mut on_decl: F,
+    ) -> Result<StreamSummary, StreamError>
+    where
+        F: FnMut(&Arena, &WellKnown, DeclProfileEvent<'_>),
+    {
+        let mut visited = core::mem::take(&mut self.visited_modules);
+        let mut visiting: HashSet<PathBuf> = HashSet::new();
+        let res = self.stream_dfs(
+            entry_olean,
+            search_paths,
+            &mut visited,
+            &mut visiting,
+            Some((&mut on_decl, continue_on_error)),
+        );
+        self.visited_modules = visited;
+        res?;
+        let canon = std::fs::canonicalize(entry_olean).unwrap_or_else(|_| entry_olean.to_path_buf());
+        if let Some(cids) = self.module_consts.get(&canon) {
+            self.last_module_consts = cids.clone();
+        }
+        Ok(self.summary)
+    }
+
     /// Streams an `.olean` and all its transitive imports in topological dependency order,
     /// reading each module's bytes into RAM, compiling → analyzing → proofchecking immediately,
     /// and releasing raw `.olean` bytes before advancing to the next module.
@@ -1176,6 +1242,11 @@ impl OleanStreamSession {
                 let mod_name = self.format_name_direct(&view, view.ctor_obj(iloc, 0)?)?;
                 if let Some(p) = resolve_mod(search_paths, &mod_name) {
                     import_paths.push(p);
+                } else if self.verify_enabled && !mod_name.is_empty() {
+                    return Err(StreamError::MissingImport {
+                        module: mod_name,
+                        imported_by: canon,
+                    });
                 }
             }
             if let Some(ph) = priv_hdr {
@@ -1185,6 +1256,11 @@ impl OleanStreamSession {
                     let mod_name = self.format_name_direct(&view, view.ctor_obj(iloc, 0)?)?;
                     if let Some(p) = resolve_mod(search_paths, &mod_name) {
                         import_paths.push(p);
+                    } else if self.verify_enabled && !mod_name.is_empty() {
+                        return Err(StreamError::MissingImport {
+                            module: mod_name,
+                            imported_by: canon,
+                        });
                     }
                 }
             }
@@ -1206,6 +1282,8 @@ impl OleanStreamSession {
             priv_bytes.as_deref(),
             observer,
         )?;
+        self.module_consts
+            .insert(canon.clone(), self.last_module_consts.clone());
         visiting.remove(&canon);
         visited.insert(canon);
         Ok(())
@@ -1771,5 +1849,32 @@ mod tests {
             !d.taint.uses_custom_axiom(),
             "String.Internal.append must not be tainted as a custom axiom"
         );
+    }
+
+    #[test]
+    fn incremental_corpus_session_skips_already_verified_spine() {
+        let paths = default_lean_search_paths();
+        let Some(prelude) = paths
+            .iter()
+            .map(|p| p.join("Init/Prelude.olean"))
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        let mut sess = OleanStreamSession::new(VerifyOptions::default());
+        sess.digest_enabled = true;
+        let s1 = sess
+            .stream_module_graph_incremental(&prelude, &paths)
+            .expect("first incremental stream");
+        assert!(s1.modules_streamed >= 1 && s1.decls_verified > 100);
+        let first_consts = sess.last_module_consts.len();
+
+        // Second call on the same entry must skip 100% of already-verified modules in O(1).
+        let s2 = sess
+            .stream_module_graph_incremental(&prelude, &paths)
+            .expect("second incremental stream");
+        assert_eq!(s2.modules_streamed, s1.modules_streamed);
+        assert_eq!(s2.decls_verified, s1.decls_verified);
+        assert_eq!(sess.last_module_consts.len(), first_consts);
     }
 }

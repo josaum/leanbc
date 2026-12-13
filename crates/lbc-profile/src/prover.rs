@@ -89,6 +89,10 @@ pub struct PremiseIndex {
     pub c_eq: Option<ConstId>,
     pub c_eq_refl: Option<ConstId>,
     pub c_eq_symm: Option<ConstId>,
+    pub c_eq_trans: Option<ConstId>,
+    pub c_eq_mp: Option<ConstId>,
+    pub c_eq_mpr: Option<ConstId>,
+    pub c_congr_arg: Option<ConstId>,
     pub c_true: Option<ConstId>,
     pub c_true_intro: Option<ConstId>,
     pub c_false: Option<ConstId>,
@@ -124,10 +128,10 @@ impl PremiseIndex {
             let h = d.header();
             let s = arena.format_name(h.name);
             match s.as_str() {
-                "Eq" | "Eq.refl" | "Eq.symm" | "True" | "True.intro" | "False" | "False.elim"
-                | "And" | "And.intro" | "And.left" | "And.right" | "Or" | "Or.inl" | "Or.inr"
-                | "Iff" | "Iff.intro" | "Iff.mp" | "Iff.mpr" | "Not" | "Ne" | "Exists"
-                | "Exists.intro" => {
+                "Eq" | "Eq.refl" | "Eq.symm" | "Eq.trans" | "Eq.mp" | "Eq.mpr" | "congrArg"
+                | "True" | "True.intro" | "False" | "False.elim" | "And" | "And.intro"
+                | "And.left" | "And.right" | "Or" | "Or.inl" | "Or.inr" | "Iff" | "Iff.intro"
+                | "Iff.mp" | "Iff.mpr" | "Not" | "Ne" | "Exists" | "Exists.intro" => {
                     name_map.insert(s, h.id);
                 }
                 _ => {}
@@ -200,6 +204,10 @@ impl PremiseIndex {
             c_eq: name_map.get("Eq").copied(),
             c_eq_refl: name_map.get("Eq.refl").copied(),
             c_eq_symm: name_map.get("Eq.symm").copied(),
+            c_eq_trans: name_map.get("Eq.trans").copied(),
+            c_eq_mp: name_map.get("Eq.mp").copied(),
+            c_eq_mpr: name_map.get("Eq.mpr").copied(),
+            c_congr_arg: name_map.get("congrArg").copied(),
             c_true: name_map.get("True").copied(),
             c_true_intro: name_map.get("True.intro").copied(),
             c_false: name_map.get("False").copied(),
@@ -1190,6 +1198,32 @@ fn expand_conjunctive_hyp(
                     ty: mpr_ty,
                 });
             }
+        } else if index.c_eq == Some(id) && args.len() == 3 {
+            // If `h : P = Q` where `P, Q : Prop` (`args[0] = Sort 0`), expose `Eq.mp h` and `Eq.mpr h`.
+            if matches!(arena.expr_kind(args[0]), ExprKind::Sort(u) if u == arena.lvl_zero()) {
+                if let (Some(c_mp), Some(c_mpr)) = (index.c_eq_mp, index.c_eq_mpr) {
+                    let n0 = NameId(0);
+                    let mp_ty = arena.mk_pi(n0, args[1], args[2], BinderInfo::Default);
+                    let mp_fn = arena.mk_const(c_mp, &[]);
+                    let mp1 = arena.mk_app(mp_fn, args[1]);
+                    let mp2 = arena.mk_app(mp1, args[2]);
+                    let mpp = arena.mk_app(mp2, hyp_expr);
+                    hyps.push(LocalHyp {
+                        expr: mpp,
+                        ty: mp_ty,
+                    });
+
+                    let mpr_ty = arena.mk_pi(n0, args[2], args[1], BinderInfo::Default);
+                    let mpr_fn = arena.mk_const(c_mpr, &[]);
+                    let mpr1 = arena.mk_app(mpr_fn, args[1]);
+                    let mpr2 = arena.mk_app(mpr1, args[2]);
+                    let mprp = arena.mk_app(mpr2, hyp_expr);
+                    hyps.push(LocalHyp {
+                        expr: mprp,
+                        ty: mpr_ty,
+                    });
+                }
+            }
         }
     }
 }
@@ -1273,6 +1307,95 @@ fn solve_atomic(
                         let e2 = tc.arena.mk_app(e1, rhs);
                         let e3 = tc.arena.mk_app(e2, lhs);
                         return Some(tc.arena.mk_app(e3, h.expr));
+                    }
+                }
+            }
+            // Local 1-step `Eq.trans` chaining through any local equality hypothesis `h : a = b`.
+            if let Some(trans_id) = sctx.index.c_eq_trans
+                && depth < sctx.cfg.max_depth
+            {
+                for h in hyps.iter().rev() {
+                    let (hh, hargs) = unwind_app_vec(tc.arena, h.ty);
+                    if !matches!(tc.arena.expr_kind(hh), ExprKind::Const { id: hid, .. } if hid == id)
+                        || hargs.len() != 3
+                    {
+                        continue;
+                    }
+                    let (ha, hb) = (hargs[1], hargs[2]);
+                    // Case A: `h : lhs = mid` -> solve `mid = rhs`
+                    if ha == lhs && hb != lhs && hb != rhs {
+                        let eq_c = tc.arena.mk_const(id, &lvls);
+                        let g1 = tc.arena.mk_app(eq_c, ty_a);
+                        let g2 = tc.arena.mk_app(g1, hb);
+                        let sub = tc.arena.mk_app(g2, rhs);
+                        if let Some(p2) = solve_goal(tc, sctx, sub, sub, hyps, depth + 1) {
+                            let tc_c = tc.arena.mk_const(trans_id, &lvls);
+                            let e1 = tc.arena.mk_app(tc_c, ty_a);
+                            let e2 = tc.arena.mk_app(e1, lhs);
+                            let e3 = tc.arena.mk_app(e2, hb);
+                            let e4 = tc.arena.mk_app(e3, rhs);
+                            let e5 = tc.arena.mk_app(e4, h.expr);
+                            return Some(tc.arena.mk_app(e5, p2));
+                        }
+                    }
+                    // Case B: `h : mid = lhs` -> `Eq.trans (Eq.symm h) p2`
+                    if hb == lhs && ha != lhs && ha != rhs
+                        && let Some(symm_id) = sctx.index.c_eq_symm
+                    {
+                        let eq_c = tc.arena.mk_const(id, &lvls);
+                        let g1 = tc.arena.mk_app(eq_c, ty_a);
+                        let g2 = tc.arena.mk_app(g1, ha);
+                        let sub = tc.arena.mk_app(g2, rhs);
+                        if let Some(p2) = solve_goal(tc, sctx, sub, sub, hyps, depth + 1) {
+                            let sc = tc.arena.mk_const(symm_id, &lvls);
+                            let s1 = tc.arena.mk_app(sc, ty_a);
+                            let s2 = tc.arena.mk_app(s1, ha);
+                            let s3 = tc.arena.mk_app(s2, lhs);
+                            let h_symm = tc.arena.mk_app(s3, h.expr);
+                            let tc_c = tc.arena.mk_const(trans_id, &lvls);
+                            let e1 = tc.arena.mk_app(tc_c, ty_a);
+                            let e2 = tc.arena.mk_app(e1, lhs);
+                            let e3 = tc.arena.mk_app(e2, ha);
+                            let e4 = tc.arena.mk_app(e3, rhs);
+                            let e5 = tc.arena.mk_app(e4, h_symm);
+                            return Some(tc.arena.mk_app(e5, p2));
+                        }
+                    }
+                }
+            }
+            // Structural congruence `congrArg.{u, v} α β a₁ a₂ f h_eq : f a₁ = f a₂`.
+            if let Some(cg_id) = sctx.index.c_congr_arg
+                && depth < sctx.cfg.max_depth
+                && let (
+                    ExprKind::App {
+                        fn_expr: lf,
+                        arg: la,
+                    },
+                    ExprKind::App {
+                        fn_expr: rf,
+                        arg: ra,
+                    },
+                ) = (tc.arena.expr_kind(lhs), tc.arena.expr_kind(rhs))
+                && lf == rf
+                && la != ra
+            {
+                if let Ok(dom_ty) = tc.infer_type_only(la)
+                    && let Ok(dom_sort_ty) = tc.infer_type_only(dom_ty)
+                    && let Ok(u) = tc.ensure_sort(dom_sort_ty)
+                {
+                    let eq_u = tc.arena.mk_const(id, &[u]);
+                    let g1 = tc.arena.mk_app(eq_u, dom_ty);
+                    let g2 = tc.arena.mk_app(g1, la);
+                    let sub = tc.arena.mk_app(g2, ra);
+                    if let Some(h_arg) = solve_goal(tc, sctx, sub, sub, hyps, depth + 1) {
+                        let v = lvls[0];
+                        let cg = tc.arena.mk_const(cg_id, &[u, v]);
+                        let e1 = tc.arena.mk_app(cg, dom_ty);
+                        let e2 = tc.arena.mk_app(e1, ty_a);
+                        let e3 = tc.arena.mk_app(e2, la);
+                        let e4 = tc.arena.mk_app(e3, ra);
+                        let e5 = tc.arena.mk_app(e4, lf);
+                        return Some(tc.arena.mk_app(e5, h_arg));
                     }
                 }
             }
