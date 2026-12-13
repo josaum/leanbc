@@ -11,7 +11,7 @@ impl FastKey for u32 {
     fn fast_hash(self) -> usize {
         // Full-avalanche 32-bit mix so bit-31 (SCRATCH_BIT) spreads cleanly into low buckets.
         let mut x = self ^ (self >> 16);
-        x = x.wrapping_mul(0x45d9_f3b);
+        x = x.wrapping_mul(0x045d_9f3b);
         (x ^ (x >> 16)) as usize
     }
 }

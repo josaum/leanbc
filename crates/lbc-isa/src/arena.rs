@@ -993,11 +993,10 @@ impl Arena {
         // In scratch mode: if no child references ScratchArena, try O(1) hit in PermArena first!
         // Preserves canonical pointer equality (`a == b`) with persistent terms and enables
         // crystallized `perm_whnf_cache` hits across declarations!
-        if can_hit_perm {
-            if let Some(id) = self.find_in_perm(node, extra_payload) {
+        if can_hit_perm
+            && let Some(id) = self.find_in_perm(node, extra_payload) {
                 return id;
             }
-        }
 
         let h = node.hash;
         if let Some(idx) = self.scratch_table.find(h, |idx| {

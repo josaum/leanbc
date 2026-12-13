@@ -67,7 +67,7 @@ impl ExprNode {
     #[inline]
     pub fn children(&self, out: &mut [ExprId; 3]) -> usize {
         match self.tag {
-            4 | 5 | 6 => {
+            4..=6 => {
                 out[0] = ExprId(self.a);
                 out[1] = ExprId(self.b);
                 2

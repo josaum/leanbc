@@ -65,7 +65,7 @@ impl StreamAnalysis {
     }
 
     pub fn reserve_decls(&mut self, cap: usize) {
-        let words = (cap + 63) / 64 + 1;
+        let words = cap.div_ceil(64) + 1;
         self.sorry_taint.reserve(words);
         self.axiom_taint.reserve(words);
     }

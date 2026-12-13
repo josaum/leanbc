@@ -741,11 +741,10 @@ impl OleanStreamSession {
         }
 
         // Strict verification mode: NEVER accept silently stubbed missing imports as axioms!
-        if self.verify_enabled {
-            if let Some(missing) = self.unresolved_const.take() {
+        if self.verify_enabled
+            && let Some(missing) = self.unresolved_const.take() {
                 return Err(StreamError::Kernel(KernelError::UnknownConst(missing)));
             }
-        }
 
         // If a cross-module override updated a previously seen ConstId, melt crystallized `perm_whnf`.
         if has_override {
@@ -761,7 +760,7 @@ impl OleanStreamSession {
         if self.digest_enabled {
             self.corpus.reserve_decls(self.decls.len());
         }
-        let need_words = (self.decls.len() + 63) / 64 + 1;
+        let need_words = self.decls.len().div_ceil(64) + 1;
         if self.verified_bits.len() < need_words {
             self.verified_bits.resize(need_words, 0);
         }
@@ -771,7 +770,7 @@ impl OleanStreamSession {
         // Reset state for any replaced/overridden entries in this batch.
         let mut batch_deferred: GenMap<ConstId, LeanVal> =
             GenMap::with_capacity((batch.len() + 16) * 2);
-        for (entry, deferred_body) in batch.iter().zip(deferred_bodies.into_iter()) {
+        for (entry, deferred_body) in batch.iter().zip(deferred_bodies) {
             let idx = entry.const_id.0 as usize;
             self.verify_state[idx] = 0;
             self.verified_bits[idx >> 6] &= !(1u64 << (idx & 63));
@@ -1013,8 +1012,8 @@ impl OleanStreamSession {
                                 _ => false,
                             };
                             let mut swallow_err = false;
-                            if !is_retryable_forward {
-                                if let Some((cb, cont)) = observer.as_mut() {
+                            if !is_retryable_forward
+                                && let Some((cb, cont)) = observer.as_mut() {
                                     cb(
                                         &self.arena,
                                         &self.wk,
@@ -1028,7 +1027,6 @@ impl OleanStreamSession {
                                     );
                                     swallow_err = *cont;
                                 }
-                            }
                             if has_deferred {
                                 match &mut self.decls[idx] {
                                     ConstantInfo::Thm(v) => v.value = dummy_sort,
@@ -1876,5 +1874,32 @@ mod tests {
         assert_eq!(s2.modules_streamed, s1.modules_streamed);
         assert_eq!(s2.decls_verified, s1.decls_verified);
         assert_eq!(sess.last_module_consts.len(), first_consts);
+    }
+
+    #[test]
+    fn missing_import_fails_fast_with_exact_module_name() {
+        let paths = default_lean_search_paths();
+        let Some(core_mod) = paths
+            .iter()
+            .map(|p| p.join("Init/Core.olean"))
+            .find(|p| p.exists())
+        else {
+            return;
+        };
+        let mut sess = OleanStreamSession::new(VerifyOptions::default());
+        sess.verify_enabled = true;
+        let err = sess
+            .stream_module_graph_incremental(&core_mod, &[])
+            .expect_err("expected MissingImport when search_paths is empty");
+        match err {
+            StreamError::MissingImport { module, .. } => {
+                assert!(
+                    module.starts_with("Init."),
+                    "expected missing Init.* import, got `{module}`"
+                );
+            }
+            other => panic!("expected MissingImport(Init.*), got {other:?}"),
+        }
+        assert_eq!(sess.summary.modules_streamed, 0);
     }
 }

@@ -738,7 +738,7 @@ pub fn mine_and_certify_mdl_macros(
         .into_iter()
         .filter(|(_, v)| v.len() >= 2)
         .collect();
-    candidate_pool.sort_by(|a, b| b.1.len().cmp(&a.1.len()));
+    candidate_pool.sort_by_key(|(_, v)| core::cmp::Reverse(v.len()));
     candidate_pool.truncate(512);
 
     let mut covered = vec![false; n_nodes];

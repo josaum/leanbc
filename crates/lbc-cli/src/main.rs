@@ -56,19 +56,18 @@ fn main() {
 /// all `.lake/packages/*/.lake/build/lib/lean` Lake dependencies (Mathlib, Batteries, Aesop, Qq, ...),
 /// and the active Lean toolchain's `lib/lean`.
 fn discover_search_paths(path: &Path, mut search_paths: Vec<PathBuf>) -> Vec<PathBuf> {
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() && !search_paths.contains(&parent.to_path_buf()) {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty() && !search_paths.contains(&parent.to_path_buf()) {
             search_paths.push(parent.to_path_buf());
         }
-    }
     let canon = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     for anc in canon.ancestors() {
         if anc.ends_with("lib/lean") && !search_paths.contains(&anc.to_path_buf()) {
             search_paths.push(anc.to_path_buf());
         }
         let pkg_dir = anc.join(".lake/packages");
-        if pkg_dir.is_dir() {
-            if let Ok(entries) = std::fs::read_dir(&pkg_dir) {
+        if pkg_dir.is_dir()
+            && let Ok(entries) = std::fs::read_dir(&pkg_dir) {
                 for ent in entries.flatten() {
                     let lib = ent.path().join(".lake/build/lib/lean");
                     if lib.is_dir() && !search_paths.contains(&lib) {
@@ -76,7 +75,6 @@ fn discover_search_paths(path: &Path, mut search_paths: Vec<PathBuf>) -> Vec<Pat
                     }
                 }
             }
-        }
     }
     for p in default_lean_search_paths() {
         if !search_paths.contains(&p) {
@@ -156,7 +154,10 @@ fn cmd_corpus(args: &[String]) -> Result<(), String> {
         return Err("corpus requires at least one <file.olean> or --list <paths.txt>".into());
     }
 
-    let search_paths = discover_search_paths(&targets[0], extra_paths);
+    let mut search_paths = extra_paths;
+    for t in &targets {
+        search_paths = discover_search_paths(t, search_paths);
+    }
     let mut jsonl_writer = match jsonl_out.as_ref() {
         Some(p) => {
             let f = std::fs::File::create(p).map_err(|e| format!("{}: {e}", p.display()))?;
@@ -741,11 +742,10 @@ fn parse_compile_flags(
     }
     let inp = input.ok_or("missing input file path")?;
     let mut search_paths = extra_paths;
-    if let Some(parent) = inp.parent() {
-        if !parent.as_os_str().is_empty() {
+    if let Some(parent) = inp.parent()
+        && !parent.as_os_str().is_empty() {
             search_paths.push(parent.to_path_buf());
         }
-    }
     for p in default_lean_search_paths() {
         if !search_paths.contains(&p) {
             search_paths.push(p);
@@ -868,11 +868,10 @@ fn cmd_disasm(args: &[String]) -> Result<(), String> {
     let mut shown = 0usize;
     for d in &bundle.decls {
         let name = bundle.arena.format_name(d.header().name);
-        if let Some(f) = filter {
-            if !name.contains(f) {
+        if let Some(f) = filter
+            && !name.contains(f) {
                 continue;
             }
-        }
         if let lbc_isa::ConstantInfo::Def(def) = d {
             println!("=== def {name} (#c{}, hints={:?}) ===", def.header.id.0, def.hints);
             print!("{}", disasm_chunk(&bundle.code, def.code, 64));
@@ -914,8 +913,8 @@ fn cmd_bench(args: &[String]) -> Result<(), String> {
     let mods = loader
         .load_with_imports(&input)
         .map_err(|e| e.to_string())?;
-    let mut raw_mem_modules: Vec<(Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>)> =
-        Vec::with_capacity(mods.len());
+    type RawMemModule = (Vec<u8>, Option<Vec<u8>>, Option<Vec<u8>>);
+    let mut raw_mem_modules: Vec<RawMemModule> = Vec::with_capacity(mods.len());
     let mut total_olean_bytes = 0usize;
     for m in &mods {
         let pub_b = std::fs::read(&m.path).map_err(|e| e.to_string())?;

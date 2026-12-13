@@ -151,6 +151,35 @@ def resolve_paperlib_closure(
     return ordered
 
 
+def parse_shard(spec: str) -> tuple[int, int]:
+    parts = spec.split("/")
+    if len(parts) != 2:
+        raise ValueError(f"invalid --shard '{spec}'; expected k/N (e.g. 0/64)")
+    k, n = int(parts[0]), int(parts[1])
+    if n <= 0 or not (0 <= k < n):
+        raise ValueError(f"invalid --shard '{spec}'; require 0 <= k < N and N > 0")
+    return k, n
+
+
+def default_leanbc_bin() -> str:
+    repo_bin = Path(__file__).resolve().parents[1] / "target" / "release" / "leanbc"
+    if repo_bin.exists():
+        return str(repo_bin)
+    return shutil.which("leanbc") or str(repo_bin)
+
+
+def find_leantar(toolchain_dir: str) -> str:
+    candidate = Path.home() / ".elan" / "toolchains" / toolchain_dir / "bin" / "leantar"
+    if candidate.exists():
+        return str(candidate)
+    found = shutil.which("leantar")
+    if found:
+        return found
+    raise FileNotFoundError(
+        f"leantar not found at {candidate} or in PATH; install Lean toolchain {toolchain_dir} via elan"
+    )
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="Stream Google DeepMind PaperLib shards through leanbc corpus")
     ap.add_argument("--filter", default=None, help="Regex over PaperLib module paths (e.g. 'Riemann|Zeta')")
@@ -160,7 +189,7 @@ def main() -> int:
     ap.add_argument("--resolve-deps", action="store_true", help="Recursively fetch transitive PaperLib.* deps")
     ap.add_argument("--work-dir", default="/tmp/leanbc-paperlib-stream", help="Transient unpack dir")
     ap.add_argument("--manifest-cache", default="/tmp/paperlib_manifest_v4_36_0.jsonl.gz")
-    ap.add_argument("--leanbc", default="/Users/josaum/projects/leanbc/target/release/leanbc")
+    ap.add_argument("--leanbc", default=default_leanbc_bin(), help="Path to leanbc binary")
     ap.add_argument("--lean-path", action="append", default=[], help="Additional .olean search paths (e.g. Mathlib)")
     ap.add_argument("--jsonl", default="/tmp/paperlib_corpus_audit.jsonl", help="Audit JSONL output path")
     ap.add_argument("--continue-on-error", action="store_true")
@@ -169,20 +198,19 @@ def main() -> int:
     ap.add_argument("--workers", type=int, default=16)
     args = ap.parse_args()
 
+    shard_pair = parse_shard(args.shard) if args.shard else None
     manifest = load_manifest(Path(args.manifest_cache), DEFAULT_REV, DEFAULT_TOOLCHAIN_DIR)
 
     seeds: list[str] = list(args.module)
     if args.filter:
         pat = re.compile(args.filter, re.I)
         matched = sorted(m for m in manifest if pat.search(m))
-        if args.shard:
-            k_s, n_s = args.shard.split("/")
-            k, n = int(k_s), int(n_s)
+        if shard_pair is not None:
+            k, n = shard_pair
             matched = [m for i, m in enumerate(matched) if i % n == k]
         seeds.extend(matched[: args.limit])
-    elif args.shard and not seeds:
-        k_s, n_s = args.shard.split("/")
-        k, n = int(k_s), int(n_s)
+    elif shard_pair is not None and not seeds:
+        k, n = shard_pair
         all_mods = sorted(manifest.keys())
         seeds = [m for i, m in enumerate(all_mods) if i % n == k][: args.limit]
 
@@ -191,7 +219,7 @@ def main() -> int:
         return 2
 
     all_to_fetch = resolve_paperlib_closure(seeds, manifest, DEFAULT_REV) if args.resolve_deps else seeds
-    leantar = os.path.expanduser(f"~/.elan/toolchains/{DEFAULT_TOOLCHAIN_DIR}/bin/leantar")
+    leantar = find_leantar(DEFAULT_TOOLCHAIN_DIR)
     work_dir = Path(args.work_dir)
     fetch_and_unpack_modules(all_to_fetch, manifest, work_dir, leantar, workers=args.workers)
 
@@ -207,6 +235,13 @@ def main() -> int:
         for p in target_oleans:
             print(p)
         return 0
+
+    if not Path(args.leanbc).exists() and shutil.which(args.leanbc) is None:
+        print(
+            f"error: leanbc binary not found at '{args.leanbc}'; build it with `cargo build --release -p lbc-cli`",
+            file=sys.stderr,
+        )
+        return 2
 
     cmd = [args.leanbc, "corpus", "--list", str(list_file), "--jsonl", args.jsonl, "--lean-path", str(lib_root)]
     for lp in args.lean_path:

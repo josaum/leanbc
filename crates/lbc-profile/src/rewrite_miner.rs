@@ -36,17 +36,13 @@ pub struct RewriteMineReport {
 /// 1 param, 1 index, 1 constructor, K-recursor enabled.
 fn detect_structural_eq_inductive(decls: &[ConstantInfo]) -> Option<ConstId> {
     for d in decls {
-        if let ConstantInfo::Rec(rec) = d {
-            if rec.k && rec.num_params == 2 && rec.num_indices == 1 && rec.rules.len() == 1 {
-                if let Some(&ind_id) = rec.all.first() {
-                    if let Some(ConstantInfo::Induct(ind)) = decls.get(ind_id.0 as usize) {
-                        if ind.num_params == 2 && ind.num_indices == 1 && ind.ctors.len() == 1 {
+        if let ConstantInfo::Rec(rec) = d
+            && rec.k && rec.num_params == 2 && rec.num_indices == 1 && rec.rules.len() == 1
+                && let Some(&ind_id) = rec.all.first()
+                    && let Some(ConstantInfo::Induct(ind)) = decls.get(ind_id.0 as usize)
+                        && ind.num_params == 2 && ind.num_indices == 1 && ind.ctors.len() == 1 {
                             return Some(ind_id);
                         }
-                    }
-                }
-            }
-        }
     }
     None
 }

@@ -149,8 +149,8 @@ fn compile_body(
                 head = fn_expr;
             }
             let argc = args_buf.len() - start;
-            for i in start..args_buf.len() {
-                emit_lazy_arg(arena, args_buf[i], cb);
+            for &arg in &args_buf[start..] {
+                emit_lazy_arg(arena, arg, cb);
                 cb.emit(Op::Push, 0);
             }
             args_buf.truncate(start);

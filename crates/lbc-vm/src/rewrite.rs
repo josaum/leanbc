@@ -405,6 +405,7 @@ fn subst_holes(
 
 /// Collects the bitmask of pattern holes (`bit (fid - 1)`) referenced in `expr`,
 /// returning `Err(())` if any out-of-range `FVar` is present.
+#[allow(clippy::result_unit_err)]
 pub fn collect_fvar_hole_mask(arena: &Arena, expr: ExprId, num_holes: usize) -> Result<u32, ()> {
     if !arena.expr_node(expr).has_fvar() {
         return Ok(0);

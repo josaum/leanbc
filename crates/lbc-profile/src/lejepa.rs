@@ -1,3 +1,4 @@
+#![allow(clippy::needless_range_loop)]
 use lbc_isa::{Arena, ConstantInfo, ExprId, ExprKind};
 use std::collections::HashSet;
 use std::time::Instant;
@@ -227,13 +228,11 @@ pub fn extract_decl_bytecode_pair(
                 ExprKind::App { fn_expr, arg } => {
                     if matches!(arena.expr_kind(fn_expr), ExprKind::App { .. }) {
                         app_spine2 += 1;
-                        if let ExprKind::App { fn_expr: f2, .. } = arena.expr_kind(fn_expr) {
-                            if let ExprKind::App { fn_expr: f3, .. } = arena.expr_kind(f2) {
-                                if matches!(arena.expr_kind(f3), ExprKind::App { .. }) {
+                        if let ExprKind::App { fn_expr: f2, .. } = arena.expr_kind(fn_expr)
+                            && let ExprKind::App { fn_expr: f3, .. } = arena.expr_kind(f2)
+                                && matches!(arena.expr_kind(f3), ExprKind::App { .. }) {
                                     app_spine4 += 1;
                                 }
-                            }
-                        }
                     }
                     if matches!(arena.expr_kind(arg), ExprKind::App { .. }) {
                         app_right_app += 1;
@@ -802,7 +801,7 @@ fn train_and_eval_regime(
     let mut opt_p = AdamState::new(model.proj_p.len());
 
     let batch_size = n_tr.min(512);
-    let steps_per_epoch = (n_tr + batch_size - 1) / batch_size;
+    let steps_per_epoch = n_tr.div_ceil(batch_size);
     let mut perm: Vec<usize> = (0..n_tr).collect();
     let d = latent_dim;
 

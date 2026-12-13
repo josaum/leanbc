@@ -22,15 +22,14 @@ pub fn default_lean_search_paths() -> Vec<PathBuf> {
         }
         return paths;
     }
-    if let Ok(out) = Command::new("lean").arg("--print-prefix").output() {
-        if out.status.success() {
+    if let Ok(out) = Command::new("lean").arg("--print-prefix").output()
+        && out.status.success() {
             let prefix = String::from_utf8_lossy(&out.stdout).trim().to_string();
             let lib = PathBuf::from(prefix).join("lib").join("lean");
             if lib.exists() && !paths.contains(&lib) {
                 paths.push(lib);
             }
         }
-    }
     paths
 }
 
@@ -42,8 +41,8 @@ fn elan_default_lib_dir() -> Option<PathBuf> {
     if let Ok(settings) = std::fs::read_to_string(elan_home.join("settings.toml")) {
         for line in settings.lines() {
             let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("default_toolchain") {
-                if let Some(eq) = rest.trim().strip_prefix('=') {
+            if let Some(rest) = trimmed.strip_prefix("default_toolchain")
+                && let Some(eq) = rest.trim().strip_prefix('=') {
                     let val = eq.trim().trim_matches('"');
                     let dir_name = val.replace('/', "--").replace(':', "---");
                     let lib = toolchains.join(dir_name).join("lib").join("lean");
@@ -51,7 +50,6 @@ fn elan_default_lib_dir() -> Option<PathBuf> {
                         return Some(lib);
                     }
                 }
-            }
         }
     }
     // Channel alias (e.g. "stable"): pick the lexicographically newest installed toolchain directly (~0.05 ms, no subprocess!).
@@ -59,11 +57,10 @@ fn elan_default_lib_dir() -> Option<PathBuf> {
     if let Ok(entries) = std::fs::read_dir(&toolchains) {
         for ent in entries.flatten() {
             let lib = ent.path().join("lib").join("lean");
-            if lib.exists() {
-                if best.as_ref().is_none_or(|b| lib > *b) {
+            if lib.exists()
+                && best.as_ref().is_none_or(|b| lib > *b) {
                     best = Some(lib);
                 }
-            }
         }
     }
     best

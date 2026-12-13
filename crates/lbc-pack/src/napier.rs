@@ -189,6 +189,12 @@ pub struct DiracMtf<const N: usize> {
     len: usize,
 }
 
+impl<const N: usize> Default for DiracMtf<N> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl<const N: usize> DiracMtf<N> {
     pub const fn new() -> Self {
         Self {

@@ -278,12 +278,11 @@ fn check_strictly_positive(
                         }
                     }
                     for &p_arg in &args[..np] {
-                        if mentions_any_const(tc.arena, p_arg, mutual) {
-                            if !check_strictly_positive(tc, p_arg, mutual, seen_nested, depth + 1)?
+                        if mentions_any_const(tc.arena, p_arg, mutual)
+                            && !check_strictly_positive(tc, p_arg, mutual, seen_nested, depth + 1)?
                             {
                                 return Ok(false);
                             }
-                        }
                     }
                     if seen_nested.contains(&id) {
                         return Ok(true);
@@ -739,11 +738,10 @@ fn is_subsingleton_inductive(
             let s_ty = tc.infer_type(binder_type)?;
             let s = tc.ensure_sort(s_ty)?;
             let fv = tc.push_local(binder_type, None);
-            if !level::is_zero(tc.arena, s) {
-                if let ExprKind::FVar(fid) = tc.arena.expr_kind(fv) {
+            if !level::is_zero(tc.arena, s)
+                && let ExprKind::FVar(fid) = tc.arena.expr_kind(fv) {
                     non_prop_fvars.push(fid);
                 }
-            }
             cur = instantiate_one(tc.arena, body, fv);
         }
     }

@@ -79,7 +79,7 @@ impl CorpusIndex {
         include_proof_deps: bool,
     ) -> Vec<ConstId> {
         let n = self.digests.len();
-        let mut visited = vec![0u64; (n + 63) / 64 + 1];
+        let mut visited = vec![0u64; n.div_ceil(64) + 1];
         let mut queue = Vec::with_capacity(64);
         let mut head = 0usize;
 

@@ -414,16 +414,14 @@ impl<'a> OleanReader<'a> {
     #[inline]
     fn ptr_to_loc(&self, raw: u64) -> Result<ObjLoc, OleanError> {
         for (idx, reg) in self.regions.iter().enumerate() {
-            if let Some(off_u64) = raw.checked_sub(reg.base_addr) {
-                if let Ok(off) = usize::try_from(off_u64) {
-                    if off >= 0x58 && off + 8 <= reg.data.len() {
+            if let Some(off_u64) = raw.checked_sub(reg.base_addr)
+                && let Ok(off) = usize::try_from(off_u64)
+                    && off >= 0x58 && off + 8 <= reg.data.len() {
                         if (off & 7) != 0 {
                             return Err(OleanError::UnalignedOffset(off));
                         }
                         return Ok(ObjLoc { region: idx, off });
                     }
-                }
-            }
         }
         Err(OleanError::InvalidPointer(raw))
     }

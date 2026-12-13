@@ -140,13 +140,13 @@ pub fn run_algebraic_self_checks() {
 
     // Positive control for Order-2 Walsh scaling (n = 4 => scale = 2^(4-2) = 4):
     let mut f = [0.0f64; 16];
-    for z in 0..16usize {
+    for (z, slot) in f.iter_mut().enumerate() {
         let x0 = (z & 1) as f64;
         let x1 = ((z >> 1) & 1) as f64;
         let x2 = ((z >> 2) & 1) as f64;
         let x3 = ((z >> 3) & 1) as f64;
         // Exact mixed partial d^2f/(dx0 dx2) = +7.5 everywhere; d^2f/(dx1 dx3) = -3.25 everywhere.
-        f[z] = 1.0 + 2.0 * x0 - 4.0 * x1 + 7.5 * x0 * x2 - 3.25 * x1 * x3;
+        *slot = 1.0 + 2.0 * x0 - 4.0 * x1 + 7.5 * x0 * x2 - 3.25 * x1 * x3;
     }
     let mut w = f;
     fwht16(&mut w);
@@ -727,10 +727,10 @@ pub fn optimize_and_ablate_bit_assignment(specs: &[OpcodeSpec], iters: usize) ->
     let con_score = evaluate_assignment(specs, &con_codes);
     certify_assignment(specs, &con_codes, &con_score);
 
-    let (sa1_codes, sa1_score, _, _) = run_sa(specs, false, iters, 0xA11CE_0001);
+    let (sa1_codes, sa1_score, _, _) = run_sa(specs, false, iters, 0x000A_11CE_0001);
     certify_assignment(specs, &sa1_codes, &sa1_score);
 
-    let (saw_codes, saw_score, jumps, epi) = run_sa(specs, true, iters, 0xA11CE_0001);
+    let (saw_codes, saw_score, jumps, epi) = run_sa(specs, true, iters, 0x000A_11CE_0001);
     certify_assignment(specs, &saw_codes, &saw_score);
 
     BitAssignAblation {
