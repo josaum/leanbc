@@ -18,6 +18,10 @@ pub enum MacroTemplate {
     AppSpine2,
     /// `App(App(App(#0, #1), #2), #3)` (generic ternary spine)
     AppSpine3,
+    /// `App^4(#0, #1, #2, #3, #4)` (4-arg spine, e.g. `OfNat.ofNat`, `Decidable` wrappers)
+    AppSpine4,
+    /// `App^6(#0, #1, #2, #3, #4, #5, #6)` (6-arg Mathlib/Lean typeclass spine, e.g. `HAdd.hAdd`)
+    AppSpine6,
     /// `Pi(#0, Pi(#1, #2))` with fixed `(binfo0, binfo1)`
     Pi2 { binfo0: u32, binfo1: u32 },
     /// `Lam(#0, Lam(#1, #2))` with fixed `(binfo0, binfo1)`
@@ -54,6 +58,8 @@ impl MacroTemplate {
             | MacroTemplate::Pi2 { .. }
             | MacroTemplate::Lam2 { .. } => 3,
             MacroTemplate::AppSpine3 => 4,
+            MacroTemplate::AppSpine4 => 5,
+            MacroTemplate::AppSpine6 => 7,
         }
     }
 
@@ -75,12 +81,16 @@ impl MacroTemplate {
             MacroTemplate::ProjField { .. } => 10,
             MacroTemplate::Pi2 { .. } | MacroTemplate::Lam2 { .. } => 6,
             MacroTemplate::AppBVar { .. } => 6,
-            MacroTemplate::AppSpine2 | MacroTemplate::AppSpine3 => 4,
+            MacroTemplate::AppSpine2
+            | MacroTemplate::AppSpine3
+            | MacroTemplate::AppSpine4
+            | MacroTemplate::AppSpine6 => 4,
         }
     }
 
     pub const fn semantic_props(&self) -> u8 {
-        let arity = self.hole_count() as u8;
+        let hc = self.hole_count();
+        let arity = if hc > 3 { 3u8 } else { hc as u8 };
         let arity_bits = ((arity & 1) << 4) | (((arity >> 1) & 1) << 5);
         let base = op_props::IS_MACRO | arity_bits;
         match self {
@@ -94,7 +104,10 @@ impl MacroTemplate {
                     | op_props::HAS_CONST_REF
                     | op_props::HAS_LITERAL_OR_IDX
             }
-            MacroTemplate::AppSpine2 | MacroTemplate::AppSpine3 => base | op_props::IS_APP_FAMILY,
+            MacroTemplate::AppSpine2
+            | MacroTemplate::AppSpine3
+            | MacroTemplate::AppSpine4
+            | MacroTemplate::AppSpine6 => base | op_props::IS_APP_FAMILY,
             MacroTemplate::Pi2 { .. } | MacroTemplate::Lam2 { .. } => base | op_props::HAS_BINDER,
             MacroTemplate::ProjField { .. } => {
                 base | op_props::HAS_CONST_REF | op_props::IS_STRUCTURAL_PROJ
@@ -113,6 +126,8 @@ impl MacroTemplate {
             MacroTemplate::AppConstLit { cid, .. } => format!("APPLIT({})", arena.const_name(cid)),
             MacroTemplate::AppSpine2 => String::from("APP_SPINE2"),
             MacroTemplate::AppSpine3 => String::from("APP_SPINE3"),
+            MacroTemplate::AppSpine4 => String::from("APP_SPINE4"),
+            MacroTemplate::AppSpine6 => String::from("APP_SPINE6"),
             MacroTemplate::Pi2 { binfo0, binfo1 } => format!("PI2({binfo0},{binfo1})"),
             MacroTemplate::Lam2 { binfo0, binfo1 } => format!("LAM2({binfo0},{binfo1})"),
             MacroTemplate::ProjField { cid, idx } => {
@@ -125,10 +140,10 @@ impl MacroTemplate {
 
 #[derive(Copy, Clone, Debug)]
 pub struct MatchCapture {
-    pub holes: [ExprId; 4],
+    pub holes: [ExprId; 7],
     pub lit_u64: u64,
     /// Interior nodes owned by this match (root + absorbed intermediate nodes).
-    pub absorbed: [ExprId; 4],
+    pub absorbed: [ExprId; 6],
     pub absorbed_len: usize,
 }
 
@@ -140,9 +155,9 @@ pub fn match_template(
 ) -> Option<MatchCapture> {
     let n0 = arena.node(root);
     let mut cap = MatchCapture {
-        holes: [ExprId(0); 4],
+        holes: [ExprId(0); 7],
         lit_u64: 0,
-        absorbed: [ExprId(0); 4],
+        absorbed: [ExprId(0); 6],
         absorbed_len: 0,
     };
 
@@ -163,7 +178,8 @@ pub fn match_template(
                 && nf.c == lvl_len
             {
                 cap.holes[0] = ExprId(n0.b);
-                cap.absorbed = [root, f, ExprId(0), ExprId(0)];
+                cap.absorbed[0] = root;
+                cap.absorbed[1] = f;
                 cap.absorbed_len = 2;
                 return Some(cap);
             }
@@ -191,7 +207,9 @@ pub fn match_template(
             {
                 cap.holes[0] = ExprId(n1.b);
                 cap.holes[1] = ExprId(n0.b);
-                cap.absorbed = [root, a1, fc, ExprId(0)];
+                cap.absorbed[0] = root;
+                cap.absorbed[1] = a1;
+                cap.absorbed[2] = fc;
                 cap.absorbed_len = 3;
                 return Some(cap);
             }
@@ -225,7 +243,10 @@ pub fn match_template(
                 cap.holes[0] = ExprId(n2.b);
                 cap.holes[1] = ExprId(n1.b);
                 cap.holes[2] = ExprId(n0.b);
-                cap.absorbed = [root, a1, a2, fc];
+                cap.absorbed[0] = root;
+                cap.absorbed[1] = a1;
+                cap.absorbed[2] = a2;
+                cap.absorbed[3] = fc;
                 cap.absorbed_len = 4;
                 return Some(cap);
             }
@@ -250,7 +271,9 @@ pub fn match_template(
                 && nl.tag == ExprTag::LitNat as u8
             {
                 cap.lit_u64 = (nl.a as u64) | ((nl.b as u64) << 32);
-                cap.absorbed = [root, fc, lit, ExprId(0)];
+                cap.absorbed[0] = root;
+                cap.absorbed[1] = fc;
+                cap.absorbed[2] = lit;
                 cap.absorbed_len = 3;
                 return Some(cap);
             }
@@ -268,7 +291,8 @@ pub fn match_template(
             cap.holes[0] = ExprId(n1.a);
             cap.holes[1] = ExprId(n1.b);
             cap.holes[2] = ExprId(n0.b);
-            cap.absorbed = [root, a1, ExprId(0), ExprId(0)];
+            cap.absorbed[0] = root;
+            cap.absorbed[1] = a1;
             cap.absorbed_len = 2;
             Some(cap)
         }
@@ -290,8 +314,40 @@ pub fn match_template(
             cap.holes[1] = ExprId(n2.b);
             cap.holes[2] = ExprId(n1.b);
             cap.holes[3] = ExprId(n0.b);
-            cap.absorbed = [root, a1, a2, ExprId(0)];
+            cap.absorbed[0] = root;
+            cap.absorbed[1] = a1;
+            cap.absorbed[2] = a2;
             cap.absorbed_len = 3;
+            Some(cap)
+        }
+        MacroTemplate::AppSpine4 => {
+            let mut cur = root;
+            for step in 0..4 {
+                let n = arena.node(cur);
+                if n.tag != ExprTag::App as u8 {
+                    return None;
+                }
+                cap.absorbed[step] = cur;
+                cap.holes[4 - step] = ExprId(n.b);
+                cur = ExprId(n.a);
+            }
+            cap.holes[0] = cur;
+            cap.absorbed_len = 4;
+            Some(cap)
+        }
+        MacroTemplate::AppSpine6 => {
+            let mut cur = root;
+            for step in 0..6 {
+                let n = arena.node(cur);
+                if n.tag != ExprTag::App as u8 {
+                    return None;
+                }
+                cap.absorbed[step] = cur;
+                cap.holes[6 - step] = ExprId(n.b);
+                cur = ExprId(n.a);
+            }
+            cap.holes[0] = cur;
+            cap.absorbed_len = 6;
             Some(cap)
         }
         MacroTemplate::Pi2 { binfo0, binfo1 } => {
@@ -306,7 +362,8 @@ pub fn match_template(
             cap.holes[0] = ExprId(n0.a);
             cap.holes[1] = ExprId(n1.a);
             cap.holes[2] = ExprId(n1.b);
-            cap.absorbed = [root, inner, ExprId(0), ExprId(0)];
+            cap.absorbed[0] = root;
+            cap.absorbed[1] = inner;
             cap.absorbed_len = 2;
             Some(cap)
         }
@@ -322,14 +379,15 @@ pub fn match_template(
             cap.holes[0] = ExprId(n0.a);
             cap.holes[1] = ExprId(n1.a);
             cap.holes[2] = ExprId(n1.b);
-            cap.absorbed = [root, inner, ExprId(0), ExprId(0)];
+            cap.absorbed[0] = root;
+            cap.absorbed[1] = inner;
             cap.absorbed_len = 2;
             Some(cap)
         }
         MacroTemplate::ProjField { cid, idx } => {
             if n0.tag == ExprTag::Proj as u8 && n0.a == cid.0 && n0.b == idx {
                 cap.holes[0] = ExprId(n0.c);
-                cap.absorbed = [root, ExprId(0), ExprId(0), ExprId(0)];
+                cap.absorbed[0] = root;
                 cap.absorbed_len = 1;
                 return Some(cap);
             }
@@ -343,7 +401,8 @@ pub fn match_template(
             let nb = arena.node(bv);
             if nb.tag == ExprTag::BVar as u8 && nb.a == idx {
                 cap.holes[0] = ExprId(n0.a);
-                cap.absorbed = [root, bv, ExprId(0), ExprId(0)];
+                cap.absorbed[0] = root;
+                cap.absorbed[1] = bv;
                 cap.absorbed_len = 2;
                 return Some(cap);
             }
@@ -403,6 +462,20 @@ pub fn expand_template(
             let a1 = arena.mk_app(cap.holes[0], cap.holes[1]);
             let a2 = arena.mk_app(a1, cap.holes[2]);
             arena.mk_app(a2, cap.holes[3])
+        }
+        MacroTemplate::AppSpine4 => {
+            let mut acc = cap.holes[0];
+            for &h in &cap.holes[1..5] {
+                acc = arena.mk_app(acc, h);
+            }
+            acc
+        }
+        MacroTemplate::AppSpine6 => {
+            let mut acc = cap.holes[0];
+            for &h in &cap.holes[1..7] {
+                acc = arena.mk_app(acc, h);
+            }
+            acc
         }
         MacroTemplate::Pi2 { binfo0, binfo1 } => {
             let inner = arena.mk_binder(ExprTag::Pi, cap.holes[1], cap.holes[2], binfo1);
@@ -513,6 +586,21 @@ fn extract_candidates_at(
                         };
                         if let Some(c) = match_template(arena, root, t) {
                             out.push((t, c));
+                        }
+                    } else if nf3.tag == ExprTag::App as u8 {
+                        if let Some(c) = match_template(arena, root, MacroTemplate::AppSpine4) {
+                            out.push((MacroTemplate::AppSpine4, c));
+                        }
+                        let f4 = ExprId(nf3.a);
+                        let nf4 = arena.node(f4);
+                        if nf4.tag == ExprTag::App as u8 {
+                            let f5 = ExprId(nf4.a);
+                            if arena.node(f5).tag == ExprTag::App as u8
+                                && let Some(c) =
+                                    match_template(arena, root, MacroTemplate::AppSpine6)
+                            {
+                                out.push((MacroTemplate::AppSpine6, c));
+                            }
                         }
                     }
                 }
@@ -845,6 +933,46 @@ mod tests {
                 m.roundtrip_certified_witnesses, m.non_overlapping_hits,
                 "every scored hit must be non-overlapping and certified"
             );
+        }
+    }
+
+    #[test]
+    fn mdl_miner_selects_and_certifies_app_spine4_and_app_spine6() {
+        let mut a = ProfileArena::new();
+        let hadd = a.add_const_name("HAdd.hAdd");
+        let nat = a.add_const_name("Nat");
+        let inst = a.add_const_name("instHAdd");
+        let c_hadd = a.mk_const(hadd, 0, 0);
+        let c_nat = a.mk_const(nat, 0, 0);
+        let c_inst = a.mk_const(inst, 0, 0);
+        let mut roots = Vec::new();
+        for i in 0..40u64 {
+            // Unshared 6-arg typeclass spine: `HAdd.hAdd a0 a1 a2 a3 a4 a5`
+            let mut cur = c_hadd;
+            let args = [
+                a.mk_lit_nat(i),
+                c_nat,
+                c_nat,
+                c_inst,
+                a.mk_lit_nat(i + 100),
+                a.mk_lit_nat(i + 200),
+            ];
+            for arg in args {
+                cur = a.mk_app(cur, arg);
+            }
+            roots.push(cur);
+        }
+        let report = mine_and_certify_mdl_macros(&mut a, &roots, 4);
+        assert!(
+            report
+                .selected
+                .iter()
+                .any(|m| m.template == MacroTemplate::AppSpine6 && m.non_overlapping_hits == 40),
+            "expected AppSpine6 to capture all 40 6-arg spines: {:?}",
+            report.selected
+        );
+        for m in &report.selected {
+            assert_eq!(m.roundtrip_certified_witnesses, m.non_overlapping_hits);
         }
     }
 }

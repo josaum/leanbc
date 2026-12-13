@@ -404,6 +404,53 @@ fn initial_sequential_codes(specs: &[OpcodeSpec]) -> Vec<u8> {
     codes
 }
 
+/// Seeds SA initial codes cleanly by placing unpinned macro opcodes (`props & IS_MACRO != 0`)
+/// into the high half-byte (`0x80..=0xFF`, `bit 7 = 1`) and unpinned core opcodes in `0x00..=0x7F`,
+/// breaking the Order-K `all_ones` hyperplane plateau for `IS_MACRO` without touching the naive
+/// `Sequential (baseline)` ablation row.
+fn initial_sa_codes(specs: &[OpcodeSpec]) -> Vec<u8> {
+    const IS_MACRO_BIT: u8 = 1 << 3;
+    assert!(
+        specs.len() <= 256,
+        "8-bit opcode space supports at most 256 opcodes; got {}",
+        specs.len()
+    );
+    let mut used = [false; 256];
+    let mut codes = vec![0u8; specs.len()];
+    for (i, s) in specs.iter().enumerate() {
+        if let Some(c) = s.fixed_code {
+            assert!(!used[c as usize], "conflicting fixed opcode 0x{c:02X}");
+            used[c as usize] = true;
+            codes[i] = c;
+        }
+    }
+    let mut next_lo = 0u8;
+    let mut next_hi = 0x80u8;
+    for (i, s) in specs.iter().enumerate() {
+        if s.fixed_code.is_none() {
+            let is_macro = (s.props & IS_MACRO_BIT) != 0;
+            let slot = if is_macro {
+                let mut cur = next_hi;
+                while used[cur as usize] {
+                    cur = cur.wrapping_add(1);
+                }
+                next_hi = cur.wrapping_add(1);
+                cur
+            } else {
+                let mut cur = next_lo;
+                while used[cur as usize] {
+                    cur = cur.wrapping_add(1);
+                }
+                next_lo = cur.wrapping_add(1);
+                cur
+            };
+            used[slot as usize] = true;
+            codes[i] = slot;
+        }
+    }
+    codes
+}
+
 fn run_sa(
     specs: &[OpcodeSpec],
     enable_walsh_order2: bool,
@@ -415,8 +462,15 @@ fn run_sa(
     // share the exact same Order-1 proposal sequence whenever `walsh_jumps == 0` (preventing
     // false ablation wins caused merely by PRNG stream perturbation).
     let mut walsh_rng = seed ^ 0x5741_4C53_485F_4F32;
-    let mut codes = initial_sequential_codes(specs);
-    let mut cur = evaluate_assignment(specs, &codes);
+    let seq_init = initial_sequential_codes(specs);
+    let seq_eval = evaluate_assignment(specs, &seq_init);
+    let hi_init = initial_sa_codes(specs);
+    let hi_eval = evaluate_assignment(specs, &hi_init);
+    let (mut codes, mut cur) = if hi_eval.energy < seq_eval.energy {
+        (hi_init, hi_eval)
+    } else {
+        (seq_init, seq_eval)
+    };
     let mut best_codes = codes.clone();
     let mut best_score = cur.clone();
 

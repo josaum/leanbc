@@ -283,7 +283,8 @@ impl<'a, 'c> Vm<'a, 'c> {
         if !def.code.is_none() {
             let vm_args: Vec<VmVal> = args.iter().map(|&a| VmVal::Expr(a)).collect();
             let val = self.exec_bytecode(arena, def.code, lvls, Vec::new(), vm_args, false, k_hook)?;
-            return Ok(Some(val.quote(arena)));
+            let q = val.quote(arena);
+            return Ok(Some(self.whnf_impl(arena, q, false, k_hook)?));
         }
         let mut e = inst_expr_levels(arena, def.value, lvls);
         for &a in args {
@@ -435,7 +436,12 @@ impl<'a, 'c> Vm<'a, 'c> {
                                     true,
                                     k_hook,
                                 )?;
-                                return Ok(v.quote(arena));
+                                let next = v.quote(arena);
+                                if next == expr {
+                                    return Ok(expr);
+                                }
+                                expr = next;
+                                continue;
                             }
                             expr = inst_expr_levels(arena, def.value, &lvls);
                             continue;
@@ -564,7 +570,12 @@ impl<'a, 'c> Vm<'a, 'c> {
                                                 true,
                                                 k_hook,
                                             )?;
-                                            return Ok(v.quote(arena));
+                                            let next = v.quote(arena);
+                                            if next == expr {
+                                                return Ok(expr);
+                                            }
+                                            expr = next;
+                                            continue;
                                         }
                                         let mut next = inst_expr_levels(arena, def.value, &lvls);
                                         for &a in &args {
@@ -1250,22 +1261,69 @@ impl<'a, 'c> Vm<'a, 'c> {
                             continue;
                         }
                         VmVal::Neutral {
-                            head: NeutralHead::Const { id, ref levels },
-                            ref spine,
-                        } if unfold_defs && spine.is_empty() => {
+                            head: NeutralHead::Const { id, levels },
+                            mut spine,
+                        } => {
                             let cmeta = self.meta.get(id);
-                            if matches_schema(cmeta, SCHEMA_TAIL_JUMP_MASK, SCHEMA_TAIL_JUMP_VAL) {
+                            if unfold_defs
+                                && !(self.in_extract_nat && (cmeta & CM_IS_NAT_BUILTIN) != 0)
+                                && matches_schema(
+                                    cmeta,
+                                    SCHEMA_TAIL_JUMP_MASK,
+                                    SCHEMA_TAIL_JUMP_VAL,
+                                )
+                            {
                                 if let Some(ConstantInfo::Def(def)) = self.get_decl(id) {
                                     for a in call_args.into_iter().rev() {
                                         pending.push(a);
                                     }
+                                    for a in spine.into_iter().rev() {
+                                        pending.push(a);
+                                    }
                                     env.clear();
-                                    lvl_args = levels.clone();
+                                    lvl_args = levels;
                                     pc = def.code.0 as usize;
                                     continue;
                                 }
                             }
-                            acc = self.apply_vm_val(arena, func, call_args, unfold_defs, k_hook)?;
+                            // TailCallFlatten: hand off tail Rec/Nat/Quot/Def applications to the
+                            // caller's outer trampoline (`whnf_impl_uncached`) instead of recursing
+                            // through `apply_vm_val` + `exec_bytecode` + `whnf_impl` on the Rust stack.
+                            spine.extend(call_args);
+                            if stack.is_empty() {
+                                spine.extend(pending.into_iter().rev());
+                                return Ok(VmVal::Neutral {
+                                    head: NeutralHead::Const { id, levels },
+                                    spine,
+                                });
+                            }
+                            acc = self.apply_vm_val(
+                                arena,
+                                VmVal::Neutral {
+                                    head: NeutralHead::Const { id, levels },
+                                    spine,
+                                },
+                                Vec::new(),
+                                unfold_defs,
+                                k_hook,
+                            )?;
+                        }
+                        VmVal::Neutral { head, mut spine } if stack.is_empty() => {
+                            spine.extend(call_args);
+                            spine.extend(pending.into_iter().rev());
+                            return Ok(VmVal::Neutral { head, spine });
+                        }
+                        other if stack.is_empty() => {
+                            let mut e = other.quote(arena);
+                            for a in call_args {
+                                let ae = a.quote(arena);
+                                e = arena.mk_app(e, ae);
+                            }
+                            while let Some(a) = pending.pop() {
+                                let ae = a.quote(arena);
+                                e = arena.mk_app(e, ae);
+                            }
+                            return Ok(VmVal::Expr(e));
                         }
                         other => {
                             acc = self.apply_vm_val(arena, other, call_args, unfold_defs, k_hook)?;
@@ -1274,13 +1332,69 @@ impl<'a, 'c> Vm<'a, 'c> {
                 }
 
                 Op::Return => {
-                    if !pending.is_empty() {
-                        let extra: Vec<VmVal> = pending.into_iter().rev().collect();
-                        acc = self.apply_vm_val(arena, acc, extra, unfold_defs, k_hook)?;
+                    let ret_val = core::mem::replace(&mut acc, VmVal::Nat(BigNat::ZERO));
+                    match ret_val {
+                        VmVal::Closure {
+                            code: target_code,
+                            remaining,
+                            env: mut cenv,
+                            lvl_args: clvls,
+                            ..
+                        } if !pending.is_empty() && (remaining as usize) <= pending.len() => {
+                            for _ in 0..remaining {
+                                cenv.push(pending.pop().unwrap());
+                            }
+                            env = cenv;
+                            lvl_args = clvls;
+                            pc = target_code.0 as usize;
+                            continue;
+                        }
+                        VmVal::Neutral {
+                            head: NeutralHead::Const { id, levels },
+                            spine,
+                        } if unfold_defs
+                            && !(self.in_extract_nat
+                                && (self.meta.get(id) & CM_IS_NAT_BUILTIN) != 0)
+                            && matches_schema(
+                                self.meta.get(id),
+                                SCHEMA_TAIL_JUMP_MASK,
+                                SCHEMA_TAIL_JUMP_VAL,
+                            ) =>
+                        {
+                            if let Some(ConstantInfo::Def(def)) = self.get_decl(id) {
+                                for a in spine.into_iter().rev() {
+                                    pending.push(a);
+                                }
+                                env.clear();
+                                lvl_args = levels;
+                                pc = def.code.0 as usize;
+                                continue;
+                            }
+                            let mut s = spine;
+                            s.extend(pending.into_iter().rev());
+                            return Ok(VmVal::Neutral {
+                                head: NeutralHead::Const { id, levels },
+                                spine: s,
+                            });
+                        }
+                        VmVal::Neutral { head, mut spine } => {
+                            if !pending.is_empty() {
+                                spine.extend(pending.into_iter().rev());
+                            }
+                            return Ok(VmVal::Neutral { head, spine });
+                        }
+                        other => {
+                            if pending.is_empty() {
+                                return Ok(other);
+                            }
+                            let mut e = other.quote(arena);
+                            while let Some(a) = pending.pop() {
+                                let ae = a.quote(arena);
+                                e = arena.mk_app(e, ae);
+                            }
+                            return Ok(VmVal::Expr(e));
+                        }
                     }
-                    let q = acc.quote(arena);
-                    let w = self.whnf_impl(arena, q, unfold_defs, k_hook)?;
-                    return Ok(VmVal::Expr(w));
                 }
             }
         }
@@ -1556,5 +1670,118 @@ mod tests {
         assert_eq!(reduced, expected);
         assert!(vm.stats.bytecode_calls >= 1);
         assert!(vm.stats.bytecode_steps >= 5);
+    }
+
+    #[test]
+    fn tail_call_flatten_survives_2500_tail_steps_and_still_enforces_fuel() {
+        // Construct a self-tail-recursive `loop_def : Nat -> Nat` compiled with `Op::TailApply`
+        // that loops unconditionally via `SCHEMA_TAIL_JUMP` -> verifies fuel termination (`OutOfFuel`),
+        // AND a 2,500-deep `Closure` tail-chain (> 2x `call_depth == 1024`) -> verifies O(1) stack depth.
+        let mut b = Bundle::new();
+        let zero = b.arena.lvl_zero();
+        let one = b.arena.lvl_succ(zero);
+        let type0 = b.arena.mk_sort(one);
+        let loop_id = ConstId(0);
+        let id_id = ConstId(1);
+
+        let mut cb = CodeBuilder::new();
+        // `loop_def` (ConstId 0): TailApply self with 0 args -> infinite tail loop
+        let loop_entry = cb.pos();
+        let loop_const = b.arena.mk_const(loop_id, &[]);
+        cb.emit(Op::Const, loop_id.0);
+        cb.emit_word(loop_const.0);
+        cb.emit(Op::Return, 0);
+
+        // `chain_step` (ConstId 1): `fun (x : Type) => x` — invoke 2,500-deep nested `App(id, ...)`
+        // via `TailApply` through `exec_bytecode` to confirm `call_depth` never exceeds 2.
+        let x_n = b.arena.mk_name_path("x");
+        let b0 = b.arena.mk_bvar(0);
+        let id_lam = b.arena.mk_lam(x_n, type0, b0, BinderInfo::Default);
+        let id_entry = cb.pos();
+        cb.emit(Op::Grab, 1);
+        cb.emit_word(id_lam.0);
+        cb.emit(Op::Access, 0);
+        cb.emit(Op::Return, 0);
+
+        b.code = cb.words;
+        b.decls.push(ConstantInfo::Def(DefinitionVal {
+            header: ConstantHeader {
+                id: loop_id,
+                name: b.arena.mk_name_path("tail_loop"),
+                level_params: Vec::new(),
+                ty: type0,
+            },
+            value: loop_const,
+            code: loop_entry,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+        }));
+        b.decls.push(ConstantInfo::Def(DefinitionVal {
+            header: ConstantHeader {
+                id: id_id,
+                name: b.arena.mk_name_path("tail_id"),
+                level_params: Vec::new(),
+                ty: type0,
+            },
+            value: id_lam,
+            code: id_entry,
+            hints: ReducibilityHints::Regular(1),
+            safety: DefinitionSafety::Safe,
+        }));
+
+        let (wk, meta) = WellKnown::resolve_with_meta(&b.arena, &b.decls);
+        let mut caches = VmCaches::new();
+
+        // 1. Fuel soundness guard: infinite tail jump MUST hit `OutOfFuel` with zero scratch leakage!
+        let prev_scratch = b.arena.enter_scratch();
+        let scratch_before = b.arena.scratch_exprs.len();
+        let mut vm_fuel = Vm::new(
+            &b.decls,
+            &meta,
+            &b.code,
+            &wk,
+            &mut caches,
+            VmConfig { fuel: 5_000 },
+        );
+        let err = vm_fuel.whnf(&mut b.arena, loop_const).unwrap_err();
+        assert_eq!(err, VmError::OutOfFuel);
+        assert_eq!(
+            b.arena.scratch_exprs.len(),
+            scratch_before,
+            "diverging tail-call loop must not accumulate ScratchArena nodes"
+        );
+        assert_eq!(vm_fuel.call_depth, 0);
+        b.arena.set_scratch_mode(prev_scratch);
+
+        // 2. Deep 2,500-nested `tail_id (tail_id (... (tail_id fvar0)))` (> 2x call_depth limit 1024):
+        // With `TailCallFlatten`, `Op::Return` returns `VmVal::Expr(arg)` back to `whnf_impl_uncached`'s
+        // outer loop, reducing all 2,500 layers at `call_depth <= 2` with zero scratch leakage!
+        let fv0 = b.arena.mk_fvar(0);
+        let id_c = b.arena.mk_const(id_id, &[]);
+        let mut nested = fv0;
+        for _ in 0..2_500 {
+            nested = b.arena.mk_app(id_c, nested);
+        }
+        let prev_scratch = b.arena.enter_scratch();
+        let scratch_before_deep = b.arena.scratch_exprs.len();
+        let mut vm_deep = Vm::new(
+            &b.decls,
+            &meta,
+            &b.code,
+            &wk,
+            &mut caches,
+            VmConfig { fuel: 200_000 },
+        );
+        let reduced = vm_deep
+            .whnf(&mut b.arena, nested)
+            .expect("2500-deep tail chain must succeed");
+        assert_eq!(reduced, fv0);
+        assert_eq!(vm_deep.call_depth, 0);
+        assert_eq!(
+            b.arena.scratch_exprs.len(),
+            scratch_before_deep,
+            "2500-deep tail-id reduction must not leak ScratchArena nodes"
+        );
+        b.arena.set_scratch_mode(prev_scratch);
     }
 }

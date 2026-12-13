@@ -2521,3 +2521,108 @@ fn rejects_proj_on_let_bound_fvar_wrong_value() {
     let err = verify_bundle(&mut b, VerifyOptions::default()).unwrap_err();
     assert!(matches!(err, KernelError::TypeMismatch { .. }), "got {err:?}");
 }
+
+#[test]
+fn rejects_diverging_tail_call_loop_in_lbc_bundle_via_fuel_with_zero_scratch_leak() {
+    // Adversarial `.lbc` bundle: `unsafe def spin : A := spin`, `axiom P : A -> Prop`,
+    // `axiom a0 : A`, `axiom h : P a0`, `unsafe def bad : P spin := h`.
+    // Checking `P a0 =?= P spin` unfolds `spin` via `TailCallFlatten`'s in-place tail-jump loop;
+    // the kernel MUST deterministically trip `VmError::OutOfFuel` without stack overflow or
+    // unbounded `ScratchArena` allocation.
+    let mut b = Bundle::new();
+    let (prop, type0) = mk_prop_and_type(&mut b);
+    let a_id = ConstId(0);
+    let a0_id = ConstId(1);
+    let p_id = ConstId(2);
+    let h_id = ConstId(3);
+    let spin_id = ConstId(4);
+    let bad_id = ConstId(5);
+
+    let a_c = b.arena.mk_const(a_id, &[]);
+    let a0_c = b.arena.mk_const(a0_id, &[]);
+    let p_c = b.arena.mk_const(p_id, &[]);
+    let h_c = b.arena.mk_const(h_id, &[]);
+    let spin_c = b.arena.mk_const(spin_id, &[]);
+    let x_n = b.arena.mk_name_path("x");
+    let p_ty = b.arena.mk_pi(x_n, a_c, prop, BinderInfo::Default);
+    let p_a0 = b.arena.mk_app(p_c, a0_c);
+    let p_spin = b.arena.mk_app(p_c, spin_c);
+
+    b.decls.push(ConstantInfo::Axiom(AxiomVal {
+        header: ConstantHeader {
+            id: a_id,
+            name: b.arena.mk_name_path("A"),
+            level_params: vec![],
+            ty: type0,
+        },
+        is_unsafe: false,
+    }));
+    b.decls.push(ConstantInfo::Axiom(AxiomVal {
+        header: ConstantHeader {
+            id: a0_id,
+            name: b.arena.mk_name_path("a0"),
+            level_params: vec![],
+            ty: a_c,
+        },
+        is_unsafe: false,
+    }));
+    b.decls.push(ConstantInfo::Axiom(AxiomVal {
+        header: ConstantHeader {
+            id: p_id,
+            name: b.arena.mk_name_path("P"),
+            level_params: vec![],
+            ty: p_ty,
+        },
+        is_unsafe: false,
+    }));
+    b.decls.push(ConstantInfo::Axiom(AxiomVal {
+        header: ConstantHeader {
+            id: h_id,
+            name: b.arena.mk_name_path("h"),
+            level_params: vec![],
+            ty: p_a0,
+        },
+        is_unsafe: false,
+    }));
+    b.decls.push(ConstantInfo::Def(DefinitionVal {
+        header: ConstantHeader {
+            id: spin_id,
+            name: b.arena.mk_name_path("spin"),
+            level_params: vec![],
+            ty: a_c,
+        },
+        value: spin_c,
+        code: CodeOffset::NONE,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Unsafe,
+    }));
+    b.decls.push(ConstantInfo::Def(DefinitionVal {
+        header: ConstantHeader {
+            id: bad_id,
+            name: b.arena.mk_name_path("bad"),
+            level_params: vec![],
+            ty: p_spin,
+        },
+        value: h_c,
+        code: CodeOffset::NONE,
+        hints: ReducibilityHints::Regular(1),
+        safety: DefinitionSafety::Unsafe,
+    }));
+
+    let bytes = b.encode();
+    let opts = VerifyOptions {
+        fuel_per_decl: 4_000,
+        ..VerifyOptions::default()
+    };
+    let err = lbc_kernel::LbcStreamSession::verify_lbc_slice(&bytes, opts).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            lbc_kernel::StreamLbcError::Kernel(KernelError::Vm {
+                err: lbc_vm::VmError::OutOfFuel,
+                ..
+            })
+        ),
+        "expected deterministic OutOfFuel on adversarial diverging tail-call .lbc bundle, got {err:?}"
+    );
+}

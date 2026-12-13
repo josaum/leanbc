@@ -187,8 +187,9 @@ fn default_hooks() -> Vec<KernelHook> {
         KernelHook {
             id: 0,
             name: "TailCallFlatten",
-            wasm_bytes: 1_850,
-            tcb_loc: 65,
+            // Measured exact incremental bare WASM TCB delta (`193,142 B - 190,274 B`).
+            wasm_bytes: 2_868,
+            tcb_loc: 113,
         },
         KernelHook {
             id: 1,
