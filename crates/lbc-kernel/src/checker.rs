@@ -1118,6 +1118,20 @@ impl<'a, 's> TypeChecker<'a, 's> {
             let ds = self.delta_priority(s);
             match (dt, ds) {
                 (None, None) => {
+                    // A symbolic Nat.add can expose thousands of successors, one
+                    // reduction at a time. Cancel each common successor here so
+                    // comparing its arguments never grows the Rust call stack.
+                    if let Some(a) = self.nat_succ_arg(t)
+                        && let Some(b) = self.nat_succ_arg(s)
+                    {
+                        self.charge_nat_step()?;
+                        t = self.whnf_core(a)?;
+                        s = self.whnf_core(b)?;
+                        pending_couple = None;
+                        unfolded_t_const = None;
+                        unfolded_s_const = None;
+                        continue;
+                    }
                     if self.try_same_head_args(t, s)? {
                         if let (Some((c1, c2)), Some(ut), Some(us)) =
                             (pending_couple, unfolded_t_const, unfolded_s_const)
@@ -1395,17 +1409,16 @@ impl<'a, 's> TypeChecker<'a, 's> {
             return Ok(true);
         }
 
-        if let Some(eq) = self.try_def_eq_nat_lit(t, s)? {
-            return Ok(eq);
+        match (self.as_nat_lit(t), self.as_nat_lit(s)) {
+            (Some(a), Some(b)) => return Ok(a == b),
+            (Some(n), None) => return self.def_eq_nat_vs_expr(n, s),
+            (None, Some(n)) => return self.def_eq_nat_vs_expr(n, t),
+            (None, None) => {}
         }
 
         let structural = match (self.arena.expr_kind(t), self.arena.expr_kind(s)) {
             (ExprKind::Sort(u), ExprKind::Sort(v)) => level::is_equiv(self.arena, u, v),
             (ExprKind::FVar(a), ExprKind::FVar(b)) => a == b,
-            (ExprKind::LitNatSmall(a), ExprKind::LitNatSmall(b)) => a == b,
-            (ExprKind::LitNatBig(a), ExprKind::LitNatBig(b)) => {
-                self.arena.get_bignat(a) == self.arena.get_bignat(b)
-            }
             (ExprKind::LitStr(a), ExprKind::LitStr(b)) => a == b,
             (
                 ExprKind::Const {
@@ -1593,15 +1606,22 @@ impl<'a, 's> TypeChecker<'a, 's> {
         Ok(false)
     }
 
-    fn try_def_eq_nat_lit(&mut self, t: ExprId, s: ExprId) -> Result<Option<bool>, KernelError> {
-        let lit_t = self.as_nat_lit(t);
-        let lit_s = self.as_nat_lit(s);
-        match (lit_t, lit_s) {
-            (Some(a), Some(b)) => Ok(Some(a == b)),
-            (Some(n), None) => Ok(Some(self.def_eq_nat_vs_expr(n, s)?)),
-            (None, Some(n)) => Ok(Some(self.def_eq_nat_vs_expr(n, t)?)),
-            (None, None) => Ok(None),
+    /// Cancel only actual Nat.succ constructors. The VM remains responsible
+    /// for exposing successors through the definitions of arithmetic operations.
+    fn nat_succ_arg(&self, e: ExprId) -> Option<ExprId> {
+        if let ExprKind::App { fn_expr, arg } = self.arena.expr_kind(e)
+            && let ExprKind::Const { id, levels: [] } = self.arena.expr_kind(fn_expr)
+            && self.wk.nat_succ == Some(id)
+        {
+            return Some(arg);
         }
+        None
+    }
+
+    fn charge_nat_step(&mut self) -> Result<(), KernelError> {
+        // Traversal still costs fuel when both WHNFs came from caches.
+        self.fuel = self.fuel.checked_sub(1).ok_or(VmError::OutOfFuel)?;
+        Ok(())
     }
 
     fn as_nat_lit(&self, e: ExprId) -> Option<BigNat> {
@@ -1612,22 +1632,30 @@ impl<'a, 's> TypeChecker<'a, 's> {
         }
     }
 
-    fn def_eq_nat_vs_expr(&mut self, n: BigNat, other: ExprId) -> Result<bool, KernelError> {
-        if n.is_zero() {
-            if let Some(z) = self.wk.nat_zero {
-                let z_expr = self.arena.mk_const(z, &[]);
-                return Ok(other == z_expr);
+    fn def_eq_nat_vs_expr(&mut self, n: BigNat, mut other: ExprId) -> Result<bool, KernelError> {
+        // Count successors without interning a new (possibly large) numeral
+        // for every predecessor. The u64 fuel budget bounds the counter.
+        let mut offset = 0;
+        while let Some(arg) = self.nat_succ_arg(other) {
+            if n.to_u64() == Some(offset) {
+                return Ok(false);
             }
-            return Ok(false);
+            self.charge_nat_step()?;
+            offset += 1;
+            other = self.whnf_core(arg)?;
+            // A literal never unfolds. Follow the same one-sided lazy delta
+            // steps as is_def_eq_core, including local lets and open operands.
+            while self.delta_priority(other).is_some() {
+                let unfolded = self.unfold_one(other)?;
+                other = self.whnf_core(unfolded)?;
+            }
         }
-        if let (Some(succ_id), ExprKind::App { fn_expr, arg }) =
-            (self.wk.nat_succ, self.arena.expr_kind(other))
-            && let ExprKind::Const { id, .. } = self.arena.expr_kind(fn_expr)
-                && id == succ_id {
-                    let pred_expr = self.arena.mk_lit_nat(n.pred());
-                    return self.is_def_eq(pred_expr, arg);
-                }
-        Ok(false)
+        if let Some(base) = self.as_nat_lit(other) {
+            return Ok(n == base.add(&BigNat::from_u64(offset)));
+        }
+        Ok(n.to_u64() == Some(offset)
+            && matches!(self.arena.expr_kind(other),
+                ExprKind::Const { id, levels: [] } if self.wk.nat_zero == Some(id)))
     }
 
     fn try_struct_eta(&mut self, ctor_side: ExprId, other: ExprId) -> Result<bool, KernelError> {
