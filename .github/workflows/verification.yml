@@ -41,6 +41,11 @@ jobs:
           "$RUNNER_TEMP/smoke" "$RUNNER_TEMP/prelude.lbc"
           cargo build --locked --profile wasm --target wasm32-unknown-unknown -p lbc-ffi --no-default-features
           wc -c target/wasm32-unknown-unknown/wasm/lbc_ffi.wasm
+      - name: Check and test tools/leanbc-arrow
+        run: |
+          ulimit -s 65536
+          cargo clippy --manifest-path tools/leanbc-arrow/Cargo.toml --all-targets --locked -- -D warnings
+          cargo test --manifest-path tools/leanbc-arrow/Cargo.toml --release --locked -- --include-ignored
       - name: Test differential runner
         run: python3 -m unittest discover -s scripts -p 'test_kernel*.py'
       - name: Compare Lean Kernel Arena and generated pairs with Lean
