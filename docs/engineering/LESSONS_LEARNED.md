@@ -1,0 +1,11 @@
+# Lessons Learned & Postmortem Index — `leanbc`
+
+Curated evergreen lessons promoted from `SESSION_LOG.md` and git history. Every `LL-NNN` cites the graduated rule, test, or architectural mechanism preventing recurrence.
+
+## Index (`LL-001`–`LL-005`)
+
+- **`LL-001` (Bounded Reduction & Iterative `Nat` Offsets — `6032974`, `b298080`, `41a44b8`):** Recursive WHNF, unbounded literal probing on open `Nat` operands, and recursive `Nat` offset comparisons cause stack overflows or exponential blowup on real Mathlib terms. **Graduated to:** Explicit heap continuation frames (`WhnfFrame`/`BcCallFrame`), iterative `Nat` offset comparison, bounded literal probing, `INV-005`, and `.agents/rules/rust-and-tcb-standards.md`.
+- **`LL-002` (Public Axiom Stubs vs. Private Opaque Bodies — `6f2abf4`, `21c8607`):** Treating public `.olean` `Axiom` stubs as true axioms produces false custom-axiom taint relative to Lean's `#print axioms`, and fixed 64-bit bitmasks silently truncate custom axioms on large corpora. **Graduated to:** `lbc-olean` upgrading public stubs to private `Opaque` bodies, `AxiomTaint` 256-bit + sorted spill vec, `INV-008`, and `scripts/kernel_arena.py` `Lean.collectAxioms` parity.
+- **`LL-003` (Fail-Closed Digest Exposure — `2eb500d`, `tests/c_smoke.c`):** Retaining prior session digests or flushing partial Arrow batches when a later declaration fails verification allows downstream consumers (`atlas-brain`) to accept tainted receipts. **Graduated to:** Atomic session digest clearing in `lbc_session_verify_lbc`, zero-byte stdout guarantee in `tools/leanbc-arrow`, and `INV-006`.
+- **`LL-004` (Debug-Build Stack Requirement for `Init` Streaming — `aa9c42b`):** Unoptimized debug builds of `lbc-olean` `Init` streaming tests exceed default 8 MiB thread stacks. **Graduated to:** Dedicated 16 MiB thread stacks in `lbc-olean` tests + `ulimit -s 65536` in CI and `.agents/rules/testing-and-differential.md`.
+- **`LL-005` (Keep Arrow Outside `#![no_std]` TCB — `2eb500d`):** Pulling `arrow-*` crates into the root workspace would destroy the zero-dependency `Cargo.lock` and bloat bare WASM builds. **Graduated to:** Separate `[workspace]` at `tools/leanbc-arrow/Cargo.toml` (`INV-001`, `Y-002`).
