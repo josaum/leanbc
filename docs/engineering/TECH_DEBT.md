@@ -5,12 +5,12 @@ Point-in-time register of consciously accepted (`Deliberate / Prudent`) and disc
 ## Active Entries (`TD-001`–`TD-008`)
 
 ### `TD-001` — Missing Root `LICENSE` File
-- **Status:** `Open`
+- **Status:** `Closed` (`2026-12-14` — added root Apache-2.0 `LICENSE` matching `Cargo.toml:18` and `tools/leanbc-arrow/Cargo.toml:5`)
 - **Date / Ref:** `2026-12-13` · Commit `2eb500d`
 - **Fowler Quadrant:** `Inadvertent / Prudent`
 - **Rationale:** `Cargo.toml:18` and `tools/leanbc-arrow/Cargo.toml:5` declare `license = "Apache-2.0"`, but no `LICENSE` or `LICENSE-APACHE` file exists at repo root.
 - **Affected Files:** Root directory, `Cargo.toml`, `tools/leanbc-arrow/Cargo.toml`
-- **Ongoing Cost:** License scanners and downstream legal audits (including `atlas-brain` packaging) cannot verify the license text automatically.
+- **Ongoing Cost:** Resolved — root Apache License 2.0 text is present for automated scanners and downstream `atlas-brain` packaging.
 - **Repayment Trigger:** Before first tagged release (`v0.2.0`) or crates.io publish.
 - **Owner / Target Milestone:** `@josaum` · Milestone `M2`
 
@@ -35,12 +35,12 @@ Point-in-time register of consciously accepted (`Deliberate / Prudent`) and disc
 - **Owner / Target Milestone:** `@josaum` · Milestone `M2`
 
 ### `TD-004` — `tools/leanbc-arrow` Excluded from CI & Lean-Dependent Test Marked `#[ignore]`
-- **Status:** `Open`
+- **Status:** `Closed` (`2026-12-14` — added `cargo clippy --all-targets --locked -- -D warnings` and `cargo test --release --locked -- --include-ignored` for `tools/leanbc-arrow` in `.github/workflows/verification.yml`)
 - **Date / Ref:** `2026-12-13` · Commit `2eb500d`
 - **Fowler Quadrant:** `Deliberate / Prudent`
 - **Rationale:** `tools/leanbc-arrow` is a separate `[workspace]` to keep core `Cargo.lock` dependency-free (`INV-001`), so `.github/workflows/verification.yml` does not currently build, clippy, or test it, and `tools/leanbc-arrow/tests/stream.rs:15` is `#[ignore = "requires Lean 4 on PATH"]`.
 - **Affected Files:** `.github/workflows/verification.yml`, `tools/leanbc-arrow/tests/stream.rs`
-- **Ongoing Cost:** Regressions in the `entry-digests-v1` Arrow IPC contract consumed by `atlas-brain` (`INV-012`) could slip past PR CI.
+- **Ongoing Cost:** Resolved — PR CI now lints and runs all `tools/leanbc-arrow` tests including live Lean 4 `entry-digests-v1` receipt streaming.
 - **Repayment Trigger:** Add `tools/leanbc-arrow` build/clippy/test (with `--include-ignored` since CI installs Lean 4) to `verification.yml`.
 - **Owner / Target Milestone:** `@josaum` · Milestone `M2`
 
@@ -65,12 +65,12 @@ Point-in-time register of consciously accepted (`Deliberate / Prudent`) and disc
 - **Owner / Target Milestone:** `@josaum` · Milestone `M2`
 
 ### `TD-007` — Manifest & Python Script Tooling Gaps
-- **Status:** `Open`
+- **Status:** `In Progress` (`2026-12-14` — `crates/lbc-pack/Cargo.toml` switched to `version.workspace = true`; Python lint/typecheck gates for `scripts/*.py` remain)
 - **Date / Ref:** `2026-12-13` · Commit `2eb500d`
 - **Fowler Quadrant:** `Inadvertent / Prudent`
-- **Rationale:** `crates/lbc-pack/Cargo.toml:3` hardcodes `version = "0.1.0"` instead of `version.workspace = true`; `scripts/*.py` (6 scripts, 1,823 LOC) lack `pyproject.toml`, `ruff`, and `mypy` gates.
-- **Affected Files:** `crates/lbc-pack/Cargo.toml`, `scripts/*.py`
-- **Ongoing Cost:** Version bumps can desync `lbc-pack`; Python harness regressions are only caught by `test_kernel_arena.py`.
+- **Rationale:** `crates/lbc-pack/Cargo.toml:3` hardcoded `version = "0.1.0"` instead of `version.workspace = true` (fixed); `scripts/*.py` (6 scripts, 1,823 LOC) still lack `pyproject.toml`, `ruff`, and `mypy` gates.
+- **Affected Files:** `scripts/*.py` (`crates/lbc-pack/Cargo.toml` resolved)
+- **Ongoing Cost:** Python harness regressions are only caught by `test_kernel_arena.py`.
 - **Repayment Trigger:** Next release prep (`M2`).
 - **Owner / Target Milestone:** `@josaum` · Milestone `M2`
 
