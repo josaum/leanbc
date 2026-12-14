@@ -1,0 +1,25 @@
+#!/bin/sh
+# Opt-in Conventional Commits 1.0.0 commit-msg hook.
+# Enable per-clone with: git config core.hooksPath .githooks
+
+set -eu
+
+if [ "$#" -lt 1 ] || [ -z "$1" ]; then
+    echo "commit-msg hook: missing commit message file argument" >&2
+    exit 2
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel 2>/dev/null || pwd)"
+VALIDATOR="$REPO_ROOT/.agents/scripts/commit_msg_check.py"
+
+if [ ! -f "$VALIDATOR" ]; then
+    echo "commit-msg hook: validator not found at $VALIDATOR" >&2
+    exit 1
+fi
+
+if command -v python3 >/dev/null 2>&1; then
+    exec python3 "$VALIDATOR" "$1"
+fi
+
+echo "commit-msg hook: python3 is required to validate Conventional Commits" >&2
+exit 1
