@@ -9,7 +9,7 @@ globs: "**/crates/**/*.rs, **/tools/**/*.rs, **/Cargo.toml, **/tests/c_smoke.c, 
 
 - `crates/lbc-isa`, `crates/lbc-vm`, and `crates/lbc-kernel` MUST stay `#![no_std]` + `alloc` with zero third-party dependencies.
 - Never add dependencies from `lbc-isa`/`lbc-vm`/`lbc-kernel` onto `lbc-analyze`, `lbc-olean`, `lbc-pack`, `lbc-profile`, or any external crate.
-- Keep `tools/leanbc-arrow` isolated in its own `[workspace]` (`arrow-* = "=58.3.0"`) so core `Cargo.lock` remains 100% workspace-only.
+- Keep `tools/leanbc-arrow` isolated in its own `[workspace]` (`arrow-* = "=60.1.0"`) so core `Cargo.lock` remains 100% workspace-only.
 
 ## 2. Memory, Stack & Fuel Discipline (`INV-005`)
 

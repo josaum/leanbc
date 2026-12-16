@@ -17,7 +17,7 @@ Canonical project index and always-on Antigravity rules for `josaum/leanbc` (`0.
 - **`INV-005` (Dual-Arena Apoptosis & O(1)-Stack VM):** Bit 31 separates `PermArena` (0) from `ScratchArena` (1) with per-declaration apoptosis; WHNF/bytecode runs on explicit heap frames with bounded `fuel_per_decl` (`50_000_000`) and dedicated `eta_depth`.
 - **`INV-006` & `INV-007` (Fail-Closed Receipts, C ABI & WASM):** Failed verification clears all `lbc-ffi` session digests and emits zero stdout bytes from `tools/leanbc-arrow` (`leanbc.format=entry-digests-v1`). `LbcDeclDigestFfi` stays 48 B (`taint_words` @ offset 16); bare WASM builds without `diagnostic-names`/`skeleton`.
 - **`INV-008`–`INV-010` (Unbounded Taint, Minimal `unsafe` & CI Parity):** Transitive `sorryAx`/custom axioms track beyond 256 axioms (`AxiomTaint` spill vec); `lbc-olean` upgrades public `Axiom` stubs to private `Opaque` bodies and rejects missing imports; `unsafe` stays strictly confined to 2 `LevelId` casts, read-only `mmap` (`LEANBC_NO_MMAP=1` fallback), and `lbc-ffi`.
-- **`INV-011` & `INV-012` (Workspace Hygiene & Ecosystem Contract):** `.agents/teamwork/` stays gitignored, `validate_swe_os.py --strict` exits `0`, every `TODO`/`FIXME`/`HACK` cites `TD-NNN`, and `entry-digests-v1` Zstd Arrow IPC (`arrow-* = "=58.3.0"`) remains compatible with `atlas-brain` (`scripts/certify_discovery.py`) and `jcube` Lean `v4.36.0` proofs.
+- **`INV-011` & `INV-012` (Workspace Hygiene & Ecosystem Contract):** `.agents/teamwork/` stays gitignored, `validate_swe_os.py --strict` exits `0`, every `TODO`/`FIXME`/`HACK` cites `TD-NNN`, and `entry-digests-v1` Zstd Arrow IPC (`arrow-* = "=60.1.0"`) remains compatible with `atlas-brain` (`scripts/certify_discovery.py`) and `jcube` Lean `v4.36.0` proofs.
 
 ## Verified Commands
 
@@ -36,7 +36,7 @@ python3 .agents/scripts/validate_swe_os.py --strict
 
 - `crates/lbc-{isa,vm,kernel}/` — `#![no_std]` zero-dep Trusted Computing Base (`.lbc` format, O(1)-stack ZAM VM, CIC proof checker).
 - `crates/lbc-{analyze,pack,olean,ffi,cli,profile}/` — Outside-TCB axiom analyzer, 7-stage `.lbc3` tiny-encoders, zero-AST `.olean` mmap streamer, C/WASM FFI (`include/leanbc.h`), `leanbc` CLI, and LeJEPA+SIGReg research/prover.
-- `tools/leanbc-arrow/` — Separate Cargo workspace (`arrow-* = "=58.3.0"`) streaming Zstd Arrow IPC receipts (`entry-digests-v1`).
+- `tools/leanbc-arrow/` — Separate Cargo workspace (`arrow-* = "=60.1.0"`) streaming Zstd Arrow IPC receipts (`entry-digests-v1`).
 - `scripts/` & `tests/` — Lean Kernel Arena differential harness (`kernel_arena.py`), GCS `PaperLib` feeder, `.lbcj` PyTorch LeJEPA trainers, `c_smoke.c`, and Lean fixtures.
 - `docs/{engineering,adr,research}/` & `.agents/` — Living governance, MADR 4.0.0 ADRs, research notebook, scoped rules, skills, and validator scripts.
 

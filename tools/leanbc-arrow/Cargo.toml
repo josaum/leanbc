@@ -12,6 +12,6 @@ publish = false
 lbc-isa = { path = "../../crates/lbc-isa" }
 lbc-olean = { path = "../../crates/lbc-olean" }
 lbc-kernel = { path = "../../crates/lbc-kernel" }
-arrow-array = "=58.3.0"
-arrow-schema = "=58.3.0"
-arrow-ipc = { version = "=58.3.0", features = ["zstd"] }
+arrow-array = "=60.1.0"
+arrow-schema = "=60.1.0"
+arrow-ipc = { version = "=60.1.0", features = ["zstd"] }

@@ -42,5 +42,5 @@
 | `crates/lbc-ffi/` | Boundary (`std`) | C ABI (`include/leanbc.h`, 48 B `LbcDeclDigestFfi`) & bare/full `wasm32-unknown-unknown` exports |
 | `crates/lbc-cli/` | Untrusted (`std`) | `leanbc` CLI (`stream`, `audit`, `corpus`, `check`, `compile`, `inspect`, `disasm`, `bench`) |
 | `crates/lbc-profile/` | Untrusted (`std`) | Offline 3-layer Extension Pack miner, `.lbcj` DAG exporter, CPU DAG LeJEPA+SIGReg, kernel-verified equational prover |
-| `tools/leanbc-arrow/` | Separate `[workspace]` | Streams verified entry-module digests as Zstd Arrow IPC (`leanbc.format=entry-digests-v1`, `arrow-* = "=58.3.0"`) |
+| `tools/leanbc-arrow/` | Separate `[workspace]` | Streams verified entry-module digests as Zstd Arrow IPC (`leanbc.format=entry-digests-v1`, `arrow-* = "=60.1.0"`) |
 | `scripts/` & `tests/` | Test / Research | Lean Kernel Arena differential suite (`kernel_arena.py`), GCS `PaperLib` feeder, `.lbcj` PyTorch trainers, `c_smoke.c`, Lean fixtures |

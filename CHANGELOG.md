@@ -14,4 +14,5 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Added synchronized four-repository ecosystem integration ADR (`docs/adr/0001-ecosystem-integration-jcube-atlas-leio-leanbc.md`) codifying fail-closed `entry-digests-v1` Zstd Arrow IPC receipts (`tools/leanbc-arrow`), Lean 4 `v4.35.0`/`v4.36.0` verification surfaces, and coordination across `josaum/jcube`, `josaum/atlas-brain`, `josaum/leio-code`, and `josaum/leanbc`.
 
 ### Changed
+- `tools/leanbc-arrow` moves its Arrow crates from `=58.3.0` to `=60.1.0` (`Y-004`, ADR-0001); `entry-digests-v1` is unchanged and the kernel workspace lock is untouched.
 - Inherited `version.workspace = true` in `crates/lbc-pack/Cargo.toml` instead of hardcoding `0.1.0` (`TD-007`).
